@@ -1,0 +1,248 @@
+﻿#requires -Version 5.1
+param([string]$OwnerSid, [ValidateRange(0,86400)][int]$HoldSeconds = 0, [switch]$UiConsent)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Common.ps1')
+. (Join-Path $PSScriptRoot 'Upstream.ps1')
+. (Join-Path $PSScriptRoot 'NetworkState.ps1')
+. (Join-Path $PSScriptRoot 'Wireless.ps1')
+
+function Set-HostStatus([string]$Phase, [string]$Message) {
+    $previous = $script:LastStatus
+    $script:Phase = $Phase
+    $script:LastStatus = "$Phase/$script:Step"
+    Write-HotspotJson 'state.json' ([ordered]@{
+        Session=$script:Session; Phase=$Phase; Message=$Message; Time=[DateTime]::UtcNow.ToString('o')
+        Step=$script:Step; Code=$script:FailureCode; Challenge=$script:IcsChallenge
+    })
+    # Keep only a small local log. Never persist credentials, SSIDs or device identifiers.
+    if ($script:LastStatus -ne $previous -or $Phase -eq 'Error') {
+        try {
+            $path = Join-Path $script:AppHome 'events.log'
+            $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $script:LastStatus
+            if ($script:FailureCode -match '^0x[0-9A-F]{8}$') { $line += ' ' + $script:FailureCode }
+            $line += [Environment]::NewLine
+            if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -gt 65536) {
+                [IO.File]::WriteAllText($path, $line)
+            } else { [IO.File]::AppendAllText($path, $line) }
+        } catch { }
+    }
+}
+
+function Test-HostStop {
+    if ([DateTime]::UtcNow -ge $script:Deadline) { return $true }
+    $request = Read-HotspotJson 'stop.json'
+    return ($request -and $request.Session -eq $script:Session)
+}
+
+function Wait-HotspotIcsApproval($ExpectedLink) {
+    $script:IcsChallenge = [Guid]::NewGuid().ToString('N')
+    $limit = [DateTime]::UtcNow.AddSeconds(60)
+    try {
+        Set-HostStatus 'IcsConsent' 'Windows 系统共享占用了热点端口。暂停会中断其他共享设备。可仅本次允许，结束后会尝试恢复。60 秒未选择将取消。'
+        while ([DateTime]::UtcNow -lt $limit -and !(Test-HostStop)) {
+            $reply = Read-HotspotJson 'allow-ics.json'
+            if ($reply -and $reply.Session -ceq $script:Session -and $reply.Challenge -ceq $script:IcsChallenge) {
+                $current = Get-HotspotUplink $ExpectedLink.Name
+                if ($current.Index -ne $ExpectedLink.Index -or $current.Address -ne $ExpectedLink.Address) {
+                    throw '宽带已变化。未暂停系统共享，请重新开启。'
+                }
+                if (Test-HostStop) { return $false }
+                Set-HostStatus 'Starting' '正在重新核对端口并配置共享…'
+                return $true
+            }
+            Start-Sleep -Milliseconds 400
+        }
+        if (Test-HostStop) { return $false }
+        throw '等待确认超时，未暂停系统共享。'
+    } finally { $script:IcsChallenge = $null }
+}
+
+function Invoke-SharingSession($Link, $Options) {
+    $network = $null
+    $publisher = $null
+    $interrupted = $false
+    $gateway = '192.168.137.1'
+    $problems = @()
+    $startedDhcp = $false
+    $startedDns = $false
+    $startedProxy = $false
+    $primary = $null
+    $script:Step = 'Radio'
+    $script:FailureCode = ''
+    $since = Get-Date
+    try {
+        Assert-HotspotRadio
+        $script:Step = 'DnsConfig'
+        [string[]]$servers = @(Get-HotspotResolvers $Link $Options.Dns)
+        $mtu = Get-HotspotMtu $Link.Mtu
+        $script:Step = 'Adapter'
+        if (@(Get-ActiveWfd).Count) { throw '已有 Wi-Fi Direct 网卡在运行。请先关闭旧版热点、系统移动热点或无线投屏。' }
+        $script:Step = 'WiFiDirect'
+        Set-HostStatus 'Starting' '正在启动 Wi-Fi 热点…'
+        $since = Get-Date
+        $publisher = New-HotspotPublisher $Options
+        $publisher.Start()
+        $card = $null
+        for ($i=0; $i -lt 30; $i++) {
+            if (Test-HostStop) { return $false }
+            Start-Sleep -Milliseconds 500
+            if ($publisher.Status -in @('Aborted','Stopped')) { break }
+            $found = @(Get-ActiveWfd)
+            if ($found.Count -gt 1) { throw '多块无线虚拟网卡同时启用，无法确认热点归属。' }
+            if ($found.Count -eq 1 -and $publisher.Status -eq 'Started') { $card = $found[0]; break }
+        }
+        if (!$card) { throw '热点网卡没有启动。请开启 Wi-Fi，检查驱动和无线网卡的 Wi-Fi Direct 支持。' }
+        Start-Sleep -Milliseconds 1200
+        if (Test-HostStop) { return $false }
+        if ($publisher.Status -ne 'Started') { throw '无线热点已中止，请检查 Wi-Fi 开关。' }
+        $script:Step = 'Route'
+        $verify = Get-HotspotUplink $Link.Name
+        if ($verify.Index -ne $Link.Index -or $verify.Address -ne $Link.Address) { throw '启动过程中宽带已变化，请重试。' }
+        $script:Step = 'Network'
+        Set-HostStatus 'Starting' '正在配置地址、共享网络和防火墙…'
+        $network = New-HotspotNetworkState -HotspotIndex $card.ifIndex -UpstreamIndex $Link.Index
+        $approval = @{}
+        if ($UiConsent) {
+            $expectedUplink = $Link
+            $approval.ConfirmIcsPause = { Wait-HotspotIcsApproval $expectedUplink }
+        }
+        Enable-HotspotNetwork -State $network -EnableDns:$Options.DnsRelay -EnableProxy:$Options.Proxy -AllowIcsPause:$Options.PauseIcs @approval | Out-Null
+        if (Test-HostStop) { return $false }
+        if ($Options.DnsRelay) {
+            $script:Step = 'DnsRelay'
+            $startedDns = $true
+            [DshDnsFwd]::Start($gateway, $servers[0])
+            $servers = @($gateway)
+        }
+        if ($Options.Proxy) {
+            $script:Step = 'Proxy'
+            $startedProxy = $true
+            [DshProxy]::Start($gateway, 8080)
+        }
+        $script:Step = 'Dhcp'
+        $startedDhcp = $true
+        [DshDhcp]::Start($script:AppHome, [int]$card.ifIndex, $mtu, [string[]]$servers)
+        $script:Step = 'Monitor'
+        $nextStatus = [DateTime]::MinValue
+        $nextCheck = [DateTime]::MinValue
+        $nextNetworkCheck = [DateTime]::MinValue
+        while (!(Test-HostStop)) {
+            $now = [DateTime]::UtcNow
+            if ($publisher.Status -ne 'Started') { throw '无线网卡已停止热点，请检查 Wi-Fi 开关和驱动。' }
+            if (![DshDhcp]::IsRunning -or ($startedDns -and ![DshDnsFwd]::IsRunning) -or ($startedProxy -and ![DshProxy]::IsRunning)) {
+                throw '地址分配或可选服务已退出，请检查端口占用后重试。'
+            }
+            if ($now -ge $nextCheck) {
+                try { $current = Get-HotspotUplink $Link.Name }
+                catch { $interrupted = $true; break }
+                if ($current.Index -ne $Link.Index -or $current.Address -ne $Link.Address) { $interrupted=$true; break }
+                $nextCheck = $now.AddSeconds(4)
+            }
+            if ($now -ge $nextNetworkCheck) {
+                $address = @(Get-NetIPAddress -InterfaceIndex $card.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object { $_.IPAddress -eq $gateway -and $_.PrefixLength -eq 24 -and $_.AddressState -eq 'Preferred' })
+                $nat = Get-NetNat -Name 'DSHHotspot' -ErrorAction SilentlyContinue
+                if (!$address.Count -or !$nat.Active -or $nat.InternalIPInterfaceAddressPrefix -ne '192.168.137.0/24') {
+                    throw '热点网关地址或 NAT 已变化，已停止共享。请检查是否有其他共享软件运行。'
+                }
+                $nextNetworkCheck = $now.AddSeconds(15)
+            }
+            if ($now -ge $nextStatus) {
+                $detail = '宽带已连接，手机和平板现在可以加入。'
+                if ($Options.Proxy) { $detail = '宽带已连接，已启用可选的 HTTP 代理。' }
+                Set-HostStatus 'Running' $detail
+                $nextStatus = $now.AddSeconds(10)
+            }
+            Start-Sleep -Milliseconds 600
+        }
+    } catch {
+        # Capture the initiating failure before any cleanup can throw.
+        $baseError = $_.Exception.GetBaseException()
+        $primary = $baseError.Message
+        if ($script:Step -eq 'WiFiDirect') {
+            $code = Get-HotspotWlanFailureCode $since $Options.Ssid
+            if (!$code -and $baseError -is [Runtime.InteropServices.COMException]) {
+                $code = '0x{0:X8}' -f $baseError.HResult
+            }
+            $script:FailureCode = $code
+            $primary = Get-HotspotWirelessFailure $code $primary
+        } elseif ($script:Step -eq 'Network' -and $script:Phase -eq 'IcsConsent' -and (Test-HostStop)) {
+            $primary = $null
+        }
+    } finally {
+        try { Set-HostStatus 'Stopping' '正在停止热点并恢复网络…' } catch {}
+        if ($startedDhcp) { try { [DshDhcp]::Stop() } catch { $problems += 'DHCP' } }
+        if ($startedProxy) { try { [DshProxy]::Stop() } catch { $problems += 'HTTP' } }
+        if ($startedDns) { try { [DshDnsFwd]::Stop() } catch { $problems += 'DNS' } }
+        if ($network) {
+            try {
+                Restore-HotspotNetwork -State $network | Out-Null
+                if (!$network.Restored) { $problems += $network.RestoreErrors }
+            } catch { $problems += $_.Exception.Message }
+        }
+        try { Stop-HotspotPublisher $publisher } catch { $problems += $_.Exception.GetBaseException().Message }
+        if ($problems.Count) {
+            $cleanup = '需要检查的恢复项：' + ($problems -join ' / ')
+            if ($primary) { throw "$primary  $cleanup" }
+            throw $cleanup
+        }
+    }
+    if ($primary) { throw $primary }
+    return $interrupted
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (!(New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw '请从 Hotspot.cmd 启动并允许管理员权限。'
+}
+if ($OwnerSid -and $OwnerSid -ne $script:AppSid) { throw '请用当前 Windows 账户授权，不能切换为其他账户。' }
+$mutex = [Threading.Mutex]::new($false, $script:AppMutex)
+$held = $false
+try {
+    try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+    if (!$held) { return }
+    $script:Session = [Guid]::NewGuid().ToString('N')
+    $script:Step = 'Preflight'
+    $script:FailureCode = ''
+    $script:Deadline = [DateTime]::MaxValue
+    if ($HoldSeconds) { $script:Deadline = [DateTime]::UtcNow.AddSeconds($HoldSeconds) }
+    Set-HostStatus 'Starting' '正在检查拨号连接和默认路由…'
+    if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 Hotspot.cmd 设置热点。' }
+    $settings = Get-HotspotSettings
+    $script:Step = 'Radio'
+    Assert-HotspotRadio
+    $script:Step = 'Route'
+    $link = Get-HotspotUplink $settings.Uplink
+    $script:Step = 'Components'
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime]
+    $null = [Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType = WindowsRuntime]
+    Add-Type -Path (Join-Path $PSScriptRoot 'DhcpSrv.cs')
+    if ($settings.DnsRelay -or $settings.Proxy) { Add-Type -Path (Join-Path $PSScriptRoot 'NetAux.cs') }
+    while (!(Test-HostStop)) {
+        $lost = Invoke-SharingSession $link $settings
+        if (!$lost -or (Test-HostStop)) { break }
+        if (!$settings.Reconnect) { throw '拨号连接或首选路由已变化，已停止共享。' }
+        $expected = $link.Name
+        $link = $null
+        $until = [DateTime]::UtcNow.AddMinutes(2)
+        $script:Step = 'Reconnect'
+        Set-HostStatus 'Waiting' '宽带中断，已停止共享。请重新拨号，两分钟内恢复后会自动重开。'
+        while (!(Test-HostStop) -and [DateTime]::UtcNow -lt $until) {
+            Start-Sleep -Seconds 2
+            try { $link = Get-HotspotUplink $expected } catch { continue }
+            if ($link) { break }
+        }
+        if (Test-HostStop) { break }
+        if (!$link) { throw '等待宽带恢复超时，请重新拨号后再开启热点。' }
+    }
+    $script:Step = 'Idle'
+    Set-HostStatus 'Stopped' '热点已关闭。'
+} catch {
+    if ($held) { Set-HostStatus 'Error' $_.Exception.Message }
+    throw
+} finally {
+    if ($held) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}

@@ -1,0 +1,452 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Threading;
+
+// Directly connected Ethernet/Wi-Fi clients only. No relay, PXE or other subnets.
+public static class DshDhcp
+{
+    private static readonly IPAddress Server = IPAddress.Parse("192.168.137.1");
+    private static readonly IPAddress Broadcast = IPAddress.Parse("192.168.137.255");
+    private static readonly object Lifecycle = new object();
+    private static Worker _worker;
+
+    public static bool IsRunning
+    {
+        get { lock (Lifecycle) return _worker != null && _worker.Running; }
+    }
+
+    public static string Stats()
+    {
+        lock (Lifecycle) return _worker == null ? "DHCP stopped" : _worker.State.Stats();
+    }
+
+    public static void Start(string dir, int interfaceIndex, int mtu, string[] dnsServers)
+    {
+        lock (Lifecycle)
+        {
+            if (_worker != null) throw new InvalidOperationException("Stop the previous DHCP worker first.");
+            if (String.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                throw new DirectoryNotFoundException("DHCP state directory not found.");
+            var state = new Protocol(dir, interfaceIndex, mtu, dnsServers, DateTime.UtcNow);
+            var worker = new Worker(state);
+            worker.Start();
+            _worker = worker;
+        }
+    }
+
+    public static void Stop()
+    {
+        lock (Lifecycle)
+        {
+            if (_worker == null) return;
+            _worker.Stop();
+            _worker = null;
+        }
+    }
+
+    // One reader for both sockets serializes requests. The wildcard socket receives
+    // initial broadcasts. The bound socket receives renewals and pins the source IP.
+    private sealed class Worker
+    {
+        internal readonly Protocol State;
+        internal volatile bool Running;
+        private readonly Thread _thread;
+        private readonly Socket _any = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        private readonly Socket _local = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+
+        internal Worker(Protocol state)
+        {
+            State = state;
+            _thread = new Thread(Loop) { IsBackground = true, Name = "Hotspot DHCP" };
+        }
+
+        private static void Bind(Socket socket, IPAddress address)
+        {
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+            socket.EnableBroadcast = true;
+            socket.Bind(new IPEndPoint(address, 67));
+        }
+
+        internal void Start()
+        {
+            try
+            {
+                Bind(_any, IPAddress.Any);
+                Bind(_local, Server);
+                Running = true;
+                _thread.Start();
+            }
+            catch
+            {
+                Running = false;
+                _any.Close();
+                _local.Close();
+                throw;
+            }
+        }
+
+        internal void Stop()
+        {
+            Running = false;
+            _any.Close();
+            _local.Close();
+            _thread.Join();
+        }
+
+        private void Loop()
+        {
+            var buffer = new byte[65535];
+            var ready = new List<Socket>(2);
+            try
+            {
+                while (Running)
+                {
+                    ready.Clear();
+                    ready.Add(_any);
+                    ready.Add(_local);
+                    Socket.Select(ready, null, null, 500000);
+                    foreach (var socket in ready)
+                    {
+                        if (!Running) break;
+                        EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+                        SocketFlags flags = SocketFlags.None;
+                        IPPacketInformation info;
+                        int count;
+                        try
+                        {
+                            count = socket.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref remote, out info);
+                        }
+                        catch (SocketException ex)
+                        {
+                            // A previous UDP reply can produce a delayed ICMP port-unreachable.
+                            if (ex.SocketErrorCode == SocketError.ConnectionReset) continue;
+                            throw;
+                        }
+                        if ((flags & (SocketFlags.Truncated | SocketFlags.ControlDataTruncated)) != 0) continue;
+                        IPEndPoint target;
+                        byte[] reply = State.Process(buffer, count, info.Interface, info.Address,
+                            (IPEndPoint)remote, DateTime.UtcNow, out target);
+                        if (reply != null && Running) _local.SendTo(reply, target);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Running) State.Error = ex is SocketException
+                    ? ((SocketException)ex).SocketErrorCode.ToString() : ex.GetType().Name;
+            }
+            finally
+            {
+                Running = false;
+                _any.Close();
+                _local.Close();
+            }
+        }
+    }
+
+    // This layer is independent of sockets. Tests supply packet metadata and UTC time.
+    internal sealed class Protocol
+    {
+        private const int First = 20, Last = 199, LeaseSeconds = 3600, OfferSeconds = 60;
+        private const int ConflictSeconds = 600;
+        private readonly int _index, _mtu;
+        private readonly byte[] _dns;
+        private readonly string _file;
+        private readonly object _gate = new object();
+        private readonly Slot[] _pool = new Slot[Last + 1];
+        private long _requests, _offers, _acks, _naks;
+        internal volatile string Error = "";
+
+        private sealed class Slot
+        {
+            internal string Key;
+            internal DateTime Expires;
+            internal bool Confirmed;
+            internal bool Conflict { get { return Key == null; } }
+        }
+
+        internal Protocol(string dir, int index, int mtu, string[] dns, DateTime now)
+        {
+            if (index <= 0) throw new ArgumentOutOfRangeException("index");
+            if (mtu != 0 && (mtu < 576 || mtu > 1500)) throw new ArgumentOutOfRangeException("mtu");
+            if (dns == null || dns.Length < 1 || dns.Length > 2)
+                throw new ArgumentException("Supply one or two IPv4 DNS servers.");
+            _index = index;
+            _mtu = mtu;
+            _dns = new byte[4 * dns.Length];
+            for (int i = 0; i < dns.Length; i++)
+            {
+                IPAddress ip;
+                if (!IPAddress.TryParse(dns[i], out ip) || ip.AddressFamily != AddressFamily.InterNetwork ||
+                    ip.ToString() != dns[i] || IPAddress.IsLoopback(ip) || ip.GetAddressBytes()[0] == 0 ||
+                    ip.GetAddressBytes()[0] >= 224 || ip.Equals(Broadcast))
+                    throw new ArgumentException("Invalid IPv4 DNS server.");
+                ip.GetAddressBytes().CopyTo(_dns, 4 * i);
+            }
+            _file = Path.Combine(dir, "leases.txt");
+            Load(now);
+        }
+
+        internal string Stats()
+        {
+            lock (_gate)
+            {
+                int leased = 0, pending = 0, conflicts = 0;
+                DateTime now = DateTime.UtcNow;
+                for (int i = First; i <= Last; i++)
+                {
+                    Slot slot = _pool[i];
+                    if (slot == null || slot.Expires <= now) continue;
+                    if (slot.Conflict) conflicts++;
+                    else if (slot.Confirmed) leased++;
+                    else pending++;
+                }
+                return String.Format("leases={0} pending={1} conflicts={2} requests={3} offers={4} acks={5} naks={6} err={7}",
+                    leased, pending, conflicts, _requests, _offers, _acks, _naks, Error);
+            }
+        }
+
+        private void Load(DateTime now)
+        {
+            if (!File.Exists(_file)) return;
+            var keys = new HashSet<string>();
+            foreach (string line in File.ReadLines(_file))
+            {
+                string[] fields = line.Split(' ');
+                int host;
+                long ticks;
+                // No trustworthy expiration exists for legacy MAC/IP-only records.
+                // "-" marks a temporarily unavailable address with no owner.
+                bool conflict = fields[0] == "-";
+                if (fields.Length != 3 ||
+                    !Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out host) ||
+                    host < First || host > Last || _pool[host] != null ||
+                    !Int64.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out ticks) ||
+                    ticks <= now.Ticks || ticks > now.AddSeconds(conflict ? ConflictSeconds : LeaseSeconds).Ticks) continue;
+                if (!conflict && (fields[0].Length != 64 ||
+                    !Array.TrueForAll(fields[0].ToCharArray(), Uri.IsHexDigit) || !keys.Add(fields[0]))) continue;
+                _pool[host] = new Slot { Key = conflict ? null : fields[0], Confirmed = !conflict,
+                    Expires = new DateTime(ticks, DateTimeKind.Utc) };
+            }
+        }
+
+        private void Save(DateTime now)
+        {
+            // Never leave a partially written snapshot on power loss. No MACs or
+            // client identifiers are written verbatim. Offers stay in memory.
+            string tmp = _file + "." + Path.GetRandomFileName() + ".tmp";
+            bool created = false;
+            try
+            {
+                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream, System.Text.Encoding.ASCII))
+                {
+                    created = true;
+                    for (int i = First; i <= Last; i++)
+                    {
+                        Slot s = _pool[i];
+                        if (s != null && (s.Confirmed || s.Conflict) && s.Expires > now)
+                            writer.WriteLine(String.Format(CultureInfo.InvariantCulture, "{0} {1} {2}", s.Key ?? "-", i, s.Expires.Ticks));
+                    }
+                }
+                if (File.Exists(_file)) File.Replace(tmp, _file, null);
+                else File.Move(tmp, _file);
+                created = false;
+            }
+            catch (IOException) { Error = "lease-write-failed"; }
+            catch (UnauthorizedAccessException) { Error = "lease-write-denied"; }
+            finally
+            {
+                if (created)
+                {
+                    try { File.Delete(tmp); }
+                    catch (IOException) { Error = "lease-temp-cleanup-failed"; }
+                    catch (UnauthorizedAccessException) { Error = "lease-temp-cleanup-denied"; }
+                }
+            }
+        }
+
+        private static bool OnLink(IPAddress ip)
+        {
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            return b[0] == 192 && b[1] == 168 && b[2] == 137 && b[3] > 1 && b[3] < 255;
+        }
+
+        private static int PoolIndex(IPAddress ip)
+        {
+            if (ip == null || !OnLink(ip)) return 0;
+            int n = ip.GetAddressBytes()[3];
+            return n >= First && n <= Last ? n : 0;
+        }
+
+        private static IPAddress ReadIp(byte[] p, int offset)
+        {
+            return new IPAddress(new byte[] { p[offset], p[offset + 1], p[offset + 2], p[offset + 3] });
+        }
+
+        internal byte[] Process(byte[] p, int count, int index, IPAddress destination, IPEndPoint remote,
+            DateTime now, out IPEndPoint target)
+        {
+            target = null;
+            // Missing packet metadata fails closed. A new client legitimately uses 0.0.0.0.
+            if (index != _index || remote.Port != 68 ||
+                !(Server.Equals(destination) || Broadcast.Equals(destination) || IPAddress.Broadcast.Equals(destination)) ||
+                !(IPAddress.Any.Equals(remote.Address) || OnLink(remote.Address))) return null;
+            if (count < 244 || count > p.Length || p[0] != 1 || p[1] != 1 || p[2] != 6 ||
+                p[3] != 0 || !ReadIp(p, 24).Equals(IPAddress.Any) ||
+                p[236] != 99 || p[237] != 130 || p[238] != 83 || p[239] != 99) return null;
+
+            int msg = 0;
+            IPAddress requested = null, serverId = null;
+            byte[] clientId = null;
+            bool end = false;
+            for (int i = 240; i < count;)
+            {
+                int code = p[i++];
+                if (code == 255) { end = true; break; }
+                if (code == 0) continue;
+                if (i >= count) return null;
+                int len = p[i++];
+                if (i + len > count) return null;
+                if (code == 53)
+                {
+                    if (msg != 0 || len != 1 || p[i] == 0) return null;
+                    msg = p[i];
+                }
+                if (code == 50 || code == 54)
+                {
+                    if (len != 4 || (code == 50 ? requested != null : serverId != null)) return null;
+                    if (code == 50) requested = ReadIp(p, i);
+                    else serverId = ReadIp(p, i);
+                }
+                if (code == 61)
+                {
+                    if (len < 2 || clientId != null) return null;
+                    clientId = new byte[len];
+                    Array.Copy(p, i, clientId, 0, len);
+                }
+                i += len;
+            }
+            if (!end || (msg != 1 && msg != 3 && msg != 4 && msg != 7 && msg != 8)) return null;
+            if (serverId != null && !Server.Equals(serverId)) return null;
+
+            IPAddress ci = ReadIp(p, 12);
+            bool configured = !ci.Equals(IPAddress.Any);
+            if (configured && (!OnLink(ci) || !ci.Equals(remote.Address))) return null;
+            if (msg == 1 && (configured || serverId != null)) return null;
+            if (msg == 3 && (configured == (requested != null) || (configured && serverId != null))) return null;
+            if (msg == 4 && (configured || requested == null || serverId == null ||
+                !(remote.Address.Equals(IPAddress.Any) || remote.Address.Equals(requested)))) return null;
+            if (msg == 7 && (!configured || serverId == null || requested != null)) return null;
+            if (msg == 8 && (!configured || requested != null || serverId != null)) return null;
+
+            lock (_gate)
+            {
+                _requests++;
+                if (msg == 8) // DHCPINFORM returns configuration only; no address or lease.
+                    return Reply(p, clientId, 5, 0, ci, out target);
+
+                string key;
+                using (var sha = SHA256.Create())
+                {
+                    // An opaque option 61 must not alias six identical chaddr bytes.
+                    byte[] identifier = new byte[1 + (clientId == null ? 6 : clientId.Length)];
+                    if (clientId == null) Array.Copy(p, 28, identifier, 1, 6);
+                    else { identifier[0] = 61; clientId.CopyTo(identifier, 1); }
+                    key = BitConverter.ToString(sha.ComputeHash(identifier)).Replace("-", "");
+                }
+                int known = 0, free = 0;
+                for (int i = First; i <= Last; i++)
+                {
+                    if (_pool[i] != null && _pool[i].Expires <= now) _pool[i] = null;
+                    if (_pool[i] == null) { if (free == 0) free = i; }
+                    else if (_pool[i].Key == key) known = i;
+                }
+
+                int want = PoolIndex(requested ?? ci);
+                if (msg == 4) // DHCPDECLINE: only the confirmed owner can report this address.
+                {
+                    if (known != 0 && known == want && _pool[known].Confirmed)
+                    {
+                        _pool[known] = new Slot { Expires = now.AddSeconds(ConflictSeconds) };
+                        Save(now);
+                    }
+                    return null;
+                }
+                if (msg == 7)
+                {
+                    if (known != 0 && known == want)
+                    {
+                        _pool[known] = null;
+                        Save(now);
+                    }
+                    return null;
+                }
+                if (msg == 1)
+                {
+                    int host = known != 0 ? known : (want != 0 && _pool[want] == null ? want : free);
+                    if (host == 0) return null;
+                    if (known == 0 || !_pool[host].Confirmed)
+                        _pool[host] = new Slot { Key = key, Expires = now.AddSeconds(OfferSeconds) };
+                    return Reply(p, clientId, 2, host, Broadcast, out target);
+                }
+
+                // SELECTING must match our offer. INIT-REBOOT for an unknown client
+                // on this link is ignored, so the client can retry with DISCOVER.
+                if (serverId == null && known == 0 && OnLink(requested ?? ci)) return null;
+                if (known == 0 || known != want || (configured && !_pool[known].Confirmed))
+                    return Reply(p, clientId, 6, 0, Broadcast, out target);
+                _pool[known].Confirmed = true;
+                _pool[known].Expires = now.AddSeconds(LeaseSeconds);
+                Save(now);
+                return Reply(p, clientId, 5, known, configured ? ci : Broadcast, out target);
+            }
+        }
+
+        private byte[] Reply(byte[] req, byte[] clientId, byte kind, int host, IPAddress address, out IPEndPoint target)
+        {
+            target = new IPEndPoint(address, 68);
+            if (kind == 2) _offers++;
+            else if (kind == 5) _acks++;
+            else _naks++;
+
+            byte[] r = new byte[548];
+            r[0] = 2; r[1] = 1; r[2] = 6;
+            Array.Copy(req, 4, r, 4, 4);      // transaction ID
+            if (address.Equals(Broadcast)) r[10] = 0x80;
+            else address.GetAddressBytes().CopyTo(r, 12);
+            if (host != 0) new byte[] { 192, 168, 137, (byte)host }.CopyTo(r, 16);
+            Array.Copy(req, 28, r, 28, 6);    // chaddr
+            Array.Copy(req, 236, r, 236, 4);  // magic cookie
+            int i = 240;
+            Option(r, ref i, 53, kind);
+            Option(r, ref i, 54, Server.GetAddressBytes());
+            if (clientId != null) Option(r, ref i, 61, clientId);
+            if (kind != 6)
+            {
+                if (host != 0) Option(r, ref i, 51, BitConverter.GetBytes(IPAddress.HostToNetworkOrder(LeaseSeconds)));
+                Option(r, ref i, 1, 255, 255, 255, 0);
+                Option(r, ref i, 3, Server.GetAddressBytes());
+                Option(r, ref i, 6, _dns);
+                if (_mtu != 0) Option(r, ref i, 26, (byte)(_mtu >> 8), (byte)_mtu);
+            }
+            r[i] = 255;
+            return r;
+        }
+
+        private static void Option(byte[] p, ref int offset, byte code, params byte[] value)
+        {
+            p[offset++] = code;
+            p[offset++] = (byte)value.Length;
+            value.CopyTo(p, offset);
+            offset += value.Length;
+        }
+    }
+}

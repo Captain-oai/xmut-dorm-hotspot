@@ -1,0 +1,182 @@
+#Requires -Version 5.1
+# Run in a fresh PowerShell process. No DHCP worker, sockets or admin privileges.
+$ErrorActionPreference = 'Stop'
+$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\win\DhcpSrv.cs')
+$tests = @'
+public static class OfflineDhcpTests
+{
+    const int Index = 7;
+    static readonly IPAddress Any = IPAddress.Any, Gateway = Ip(1);
+    static readonly string[] Dns = { "192.0.2.53", "198.51.100.53" };
+    static DateTime now = DateTime.UtcNow;
+    static DshDhcp.Protocol state;
+    static IPEndPoint target;
+    static int checks;
+    static IPAddress Ip(int n) { return new IPAddress(new byte[] { 192, 168, 137, (byte)n }); }
+    static void Check(bool ok, string label)
+    {
+        if (!ok) throw new Exception("DHCP test failed: " + label);
+        checks++;
+    }
+
+    static byte[] Request(int type, int id, IPAddress want = null, IPAddress server = null,
+                          IPAddress ci = null, byte[] clientId = null)
+    {
+        var b = new List<byte>(new byte[240]);
+        b[0] = 1; b[1] = 1; b[2] = 6; b[7] = 77;
+        b[28] = 2; b[32] = (byte)(id >> 8); b[33] = (byte)id;
+        if (ci != null) for (int j = 0; j < 4; j++) b[j + 12] = ci.GetAddressBytes()[j];
+        b.AddRange(new byte[] { 53, 1, (byte)type });
+        b[236] = 99; b[237] = 130; b[238] = 83; b[239] = 99;
+        if (want != null) { b.Add(50); b.Add(4); b.AddRange(want.GetAddressBytes()); }
+        if (server != null) { b.Add(54); b.Add(4); b.AddRange(server.GetAddressBytes()); }
+        if (clientId != null) { b.Add(61); b.Add((byte)clientId.Length); b.AddRange(clientId); }
+        b.Add(255);
+        return b.ToArray();
+    }
+
+    static byte[] Receive(byte[] req, int index = Index, IPAddress source = null, int port = 68, IPAddress dest = null)
+    {
+        return state.Process(req, req.Length, index, dest ?? IPAddress.Broadcast,
+            new IPEndPoint(source ?? Any, port), now, out target);
+    }
+
+    static string Option(byte[] r, int code)
+    {
+        for (int i = 240; r[i] != 255; i += 2 + r[i+1])
+            if (r[i] == code) return BitConverter.ToString(r, i+2, r[i+1]);
+        return null;
+    }
+
+    static void RejectConfig(string dir, int index, int mtu, params string[] dns)
+    {
+        try { new DshDhcp.Protocol(dir, index, mtu, dns, now); }
+        catch (ArgumentException) { checks++; return; }
+        throw new Exception("Invalid configuration accepted");
+    }
+
+    public static int Run(string dir)
+    {
+        string path = Path.Combine(dir, "leases.txt");
+        RejectConfig(dir, 0, 1480, Dns);
+        RejectConfig(dir, Index, 575, Dns);
+        RejectConfig(dir, Index, 1501, Dns);
+        RejectConfig(dir, Index, 0);
+        RejectConfig(dir, Index, 0, "::1");
+        RejectConfig(dir, Index, 0, "127.0.0.1");
+        RejectConfig(dir, Index, 0, "192.0.2.3", "192.0.2.4", "192.0.2.5");
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        byte[] discover = Request(1, 1, Ip(23));
+        Check(Receive(discover, 9) == null && Receive(discover, 0) == null, "wrong or absent interface");
+        Check(Receive(discover, port:67) == null, "relay source port");
+        Check(Receive(discover, dest:Ip(55)) == null, "unrelated destination");
+        Check(Receive(discover, source:IPAddress.Parse("192.0.2.88")) == null, "foreign source");
+        byte[] bad = Request(1, 2); bad[236] = 1;
+        Check(Receive(bad) == null, "invalid cookie");
+        bad = Request(1, 2); bad[24] = 1;
+        Check(Receive(bad) == null, "relay agent");
+        bad = Request(1, 2); bad[241] = 8;
+        Check(Receive(bad) == null, "overrun");
+        bad = Request(1, 2); bad[243] = 0;
+        Check(Receive(bad) == null, "missing end marker");
+        var offer = Receive(discover);
+        Check(offer[0] == 2 && offer[7] == 77 && offer[19] == 23 && Option(offer,53) == "02", "offer");
+        Check(target.Address.Equals(Ip(255)) && target.Port == 68, "broadcast initial offer");
+        Check(Option(offer,54) == "C0-A8-89-01" && Option(offer,26) == "05-C8", "server and MTU");
+        Check(Option(offer,6) == "C0-00-02-35-C6-33-64-35", "two DNS servers");
+        Check(Receive(Request(1,2,Ip(23)))[19] != 23 && !File.Exists(path), "temporary reservation");
+        Check(Receive(Request(3,1,Ip(23),Ip(5))) == null, "other server selected");
+        Check(Receive(Request(3,1,null,Gateway)) == null, "missing requested address");
+        var nak = Receive(Request(3,1,Ip(80),Gateway));
+        Check(Option(nak,53) == "06" && nak[19] == 0 && Option(nak,51) == null, "never ACK another IP");
+        var ack = Receive(Request(3,1,Ip(23),Gateway));
+        Check(Option(ack,53) == "05" && Option(ack,51) == "00-00-0E-10" && ack[19] == 23, "one hour ACK");
+        var opaque = new byte[] { 2,0,0,0,0,1 };
+        Check(Receive(Request(1,2,Ip(23),clientId:opaque))[19] != 23, "client ID distinct from raw MAC");
+        Check(Receive(Request(3,2,Ip(23),Gateway))[19] == 0, "occupied address cannot be confirmed");
+        string[] lines = File.ReadAllLines(path);
+        Check(lines.Length == 1 && !lines[0].Contains("02-00-00-00-00-01"), "only hashed confirmed leases persisted");
+
+        File.AppendAllText(path, "02-00-00-00-00-02 192.168.137.20\r\njunk\r\n");
+        state = new DshDhcp.Protocol(dir, Index, 0, new string[] { Dns[0] }, now);
+        Check(Receive(Request(3,2,Ip(20))) == null, "ignore unconfirmed INIT-REBOOT");
+        Check(Receive(Request(3,1,Ip(23)))[19] == 23, "confirmed lease survives reload");
+        now = now.AddMinutes(30);
+        var renew = Receive(Request(3,1,ci:Ip(23)), source:Ip(23), dest:Gateway);
+        Check(Option(renew,53) == "05" && target.Address.Equals(Ip(23)), "unicast renewal");
+        Check(Receive(Request(8,2,ci:Ip(23)),source:Ip(24)) == null, "mismatched INFORM source");
+        var inform = Receive(Request(8,2,ci:Ip(23)), source:Ip(23));
+        Check(inform[19] == 0 && Option(inform,51) == null && target.Address.Equals(Ip(23)), "INFORM no lease");
+        Check(Option(inform,6) == "C0-00-02-35" && Option(inform,26) == null, "single DNS, omit MTU");
+        Check(Receive(Request(7,2,server:Gateway,ci:Ip(23)), source:Ip(23)) == null, "foreign release silent");
+        now = now.AddMinutes(32);
+        Check(Receive(Request(1,3,Ip(23)))[19] != 23, "renewal extends and INFORM/foreign release cannot take lease");
+        Check(Receive(Request(7,1,server:Gateway,ci:Ip(23)), source:Ip(23)) == null, "release silent");
+        Check(Receive(Request(1,4,Ip(23)))[19] == 23 && File.ReadAllLines(path).Length == 0, "released slot reusable");
+        Receive(Request(3,4,Ip(23),Gateway));
+        now = now.AddSeconds(3601);
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(1,5,Ip(23)))[19] == 23, "expired lease ignored on reload");
+        Receive(Request(3,5,Ip(23),Gateway));
+        now = now.AddSeconds(3601);
+        Check(Receive(Request(1,6,Ip(23)))[19] == 23, "expired lease reused at runtime");
+        var clientId = new byte[255]; clientId[0] = 1;
+        var largest = Receive(Request(1,7,clientId:clientId));
+        Check(Option(largest,61) == BitConverter.ToString(clientId) && Option(largest,26) != null, "maximum client ID");
+        now = now.AddSeconds(61);
+
+        var hosts = new byte[180];
+        System.Threading.Tasks.Parallel.For(0, hosts.Length, delegate(int i) {
+            IPEndPoint local;
+            byte[] p = Request(1, 1000+i, Ip(20));
+            var r = state.Process(p, p.Length, Index, IPAddress.Broadcast, new IPEndPoint(Any,68), now, out local);
+            hosts[i] = r[19];
+        });
+        Check(new HashSet<byte>(hosts).Count == hosts.Length && Receive(Request(1,9)) == null, "atomic full pool");
+        now = now.AddSeconds(61);
+        Check(Receive(Request(1,9))[19] == 20, "expired offers reclaimed");
+        state = new DshDhcp.Protocol(dir, Index, 0, new string[] { Gateway.ToString() }, now);
+        Check(Option(Receive(Request(1,9)),6) == "C0-A8-89-01", "optional hotspot DNS relay");
+
+        // DECLINE applies to the confirmed lease only. Ignore unrelated reports.
+        var decline = Request(4,9,Ip(20),Gateway);
+        Check(Receive(decline) == null && Receive(Request(3,9,Ip(20),Gateway))[19] == 20, "unconfirmed offer cannot be declined");
+        Receive(Request(4,10,Ip(20),Gateway));
+        Receive(Request(4,9,Ip(20),Ip(5)));
+        Receive(Request(4,9,Ip(20)));
+        Receive(Request(4,9,Ip(21),Gateway));
+        Receive(Request(4,9,Ip(20),Gateway,Ip(20)), source:Ip(20));
+        Receive(decline, source:Ip(22));
+        Receive(decline, index:Index+1);
+        Check(Receive(Request(3,9,Ip(20)))[19] == 20, "invalid reports leave lease intact");
+        Check(Receive(decline) == null, "confirmed DECLINE silent");
+        now = now.AddSeconds(20);
+        Check(Receive(Request(1,9,Ip(20)))[19] == 21, "client gets another address after conflict");
+        Check(Receive(Request(1,10,Ip(20)))[19] == 22, "other clients cannot take the conflicting address");
+        Receive(Request(3,9,Ip(21),Gateway));
+        Receive(decline);
+        Check(Receive(Request(3,9,Ip(21)))[19] == 21, "late DECLINE cannot revoke replacement");
+        Receive(Request(4,9,Ip(21),Gateway));
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(1,11,Ip(20)))[19] == 22, "both conflicts survive restart");
+        now = now.AddSeconds(580);
+        Check(Receive(Request(1,12,Ip(21)))[19] == 20, "first conflict expires separately after ten minutes");
+        now = now.AddSeconds(20);
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(1,13,Ip(21)))[19] == 21, "expired conflict ignored on reload");
+        return checks;
+    }
+}
+'@
+Add-Type -TypeDefinition ($source + [Environment]::NewLine + $tests) -Language CSharp
+$folder = Join-Path ([System.IO.Path]::GetTempPath()) ('dhcp-test-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $folder
+try {
+    $count = [OfflineDhcpTests]::Run($folder)
+    Write-Output "DHCP offline checks passed ($count)"
+}
+finally {
+    $lease = Join-Path $folder 'leases.txt'
+    if (Test-Path -LiteralPath $lease -PathType Leaf) { Remove-Item -LiteralPath $lease }
+    [System.IO.Directory]::Delete($folder, $false)
+}

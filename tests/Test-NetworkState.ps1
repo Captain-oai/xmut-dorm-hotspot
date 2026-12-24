@@ -1,0 +1,324 @@
+﻿# Offline tests, no Pester or administrator rights required.
+# Run as a script to keep the command doubles local to the test scope.
+$ErrorActionPreference = 'Stop'
+$WarningPreference = 'SilentlyContinue'
+
+function Assert-Test($Condition, $Message) {
+    if (-not $Condition) { throw "Test failed: $Message" }
+}
+function Assert-Failure([scriptblock]$Action, $Pattern) {
+    try { & $Action } catch {
+        if ($_.Exception.Message -notmatch $Pattern) { throw }
+        return
+    }
+    throw "Expected failure matching $Pattern"
+}
+function New-TestSession {
+    $script:fake = @{
+        Adapter = [pscustomobject]@{ Name='Local* 10'; InterfaceGuid='test-card'; Status='Up'; InterfaceDescription='Microsoft Wi-Fi Direct Virtual Adapter' }
+        Links = @{
+            5 = [pscustomobject]@{ InterfaceIndex=5; InterfaceAlias='Local* 10'; ConnectionState='Connected'; Dhcp='Enabled'; Forwarding='Disabled' }
+            9 = [pscustomobject]@{ InterfaceIndex=9; InterfaceAlias='Test PPP'; ConnectionState='Connected'; Dhcp='Disabled'; Forwarding='Disabled' }
+        }
+        Addresses = @(); Nat = $null; Rules = @{}; Legacy = @(); Disabled = @()
+        Routes = @([pscustomobject]@{InterfaceIndex=9; DestinationPrefix='0.0.0.0/0'})
+        Busy = @(); Tcp = @(); Ics = 'Running'; IcsPid = 50; IcsStops = 0; IcsStarts = 0; Prompts = 0
+        FailRule = 0; FailureOnStop = $false; BadBinding = $false
+    }
+    New-HotspotNetworkState -HotspotIndex 5 -UpstreamIndex 9
+}
+function Get-NetAdapter { $fake.Adapter }
+function Get-NetNat { if ($fake.Nat) { $fake.Nat } }
+function Get-NetRoute { $fake.Routes }
+function Get-NetIPAddress { $fake.Addresses }
+function Get-NetIPInterface {
+    param($InterfaceIndex)
+    if (-not $InterfaceIndex) { return $fake.Links.Values }
+    if (-not $fake.Links.ContainsKey($InterfaceIndex)) { throw 'missing adapter' }
+    $fake.Links[$InterfaceIndex]
+}
+function Set-NetIPInterface {
+    param($InterfaceIndex, $AddressFamily, $PolicyStore, $Forwarding, $Dhcp)
+    Assert-Test ($AddressFamily -eq 'IPv4' -and $PolicyStore -eq 'ActiveStore') 'only temporary IPv4 settings'
+    if ($Dhcp) { $fake.Links[$InterfaceIndex].Dhcp = $Dhcp }
+    if ($Forwarding) { $fake.Links[$InterfaceIndex].Forwarding = $Forwarding }
+}
+function New-NetIPAddress {
+    param($InterfaceIndex, $IPAddress, $PrefixLength, $PolicyStore)
+    Assert-Test ($PolicyStore -eq 'ActiveStore' -and $InterfaceIndex -eq 5) 'temporary address on AP only'
+    $fake.Links[$InterfaceIndex].Dhcp = 'Disabled'
+    $fake.Addresses += [pscustomobject]@{
+        InterfaceIndex=$InterfaceIndex; IPAddress=$IPAddress; PrefixLength=$PrefixLength; AddressState='Preferred'
+    }
+}
+function Remove-NetIPAddress {
+    param($InterfaceIndex, $IPAddress, $PolicyStore)
+    Assert-Test ($InterfaceIndex -eq 5 -and $IPAddress -eq '192.168.137.1' -and $PolicyStore -eq 'ActiveStore') 'address removal scope'
+    $fake.Addresses = @($fake.Addresses | Where-Object { $_.InterfaceIndex -ne $InterfaceIndex -or $_.IPAddress -ne $IPAddress })
+}
+function New-NetNat {
+    param($Name, $InternalIPInterfaceAddressPrefix)
+    Assert-Test (-not $fake.Nat) 'no existing NAT'
+    $fake.Nat = [pscustomobject]@{Name=$Name; InstanceID='test-nat'; InternalIPInterfaceAddressPrefix=$InternalIPInterfaceAddressPrefix; Active=$true}
+    $fake.Nat
+}
+function Remove-NetNat {
+    param($InputObject)
+    Assert-Test ($InputObject.Name -eq 'DSHHotspot' -and $InputObject.InternalIPInterfaceAddressPrefix -eq '192.168.137.0/24') 'NAT ownership'
+    $fake.Nat = $null
+}
+function Get-NetFirewallRule {
+    param($PolicyStore, $Name)
+    if ($PolicyStore -eq 'PersistentStore') {
+        foreach ($id in $fake.Rules.Keys) {
+            if ($id -like $Name) { [pscustomobject]@{Name=$id} }
+        }
+    } else { $fake.Legacy }
+}
+function Get-NetFirewallAddressFilter { [pscustomobject]@{ LocalAddress='Any'; RemoteAddress='Any' } }
+function Get-NetFirewallPortFilter { [pscustomobject]@{ Protocol='UDP'; LocalPort='67'; RemotePort='Any' } }
+function Get-NetFirewallInterfaceFilter {
+    param($AssociatedNetFirewallRule)
+    if ($fake.BadBinding -or $AssociatedNetFirewallRule.Name -like '{*') { return [pscustomobject]@{InterfaceAlias='Any'} }
+    $AssociatedNetFirewallRule
+}
+function Get-NetFirewallApplicationFilter { [pscustomobject]@{Program='Any'} }
+function Get-NetFirewallInterfaceTypeFilter { [pscustomobject]@{InterfaceType='Any'} }
+function Get-NetFirewallSecurityFilter {
+    [pscustomobject]@{Authentication='NotRequired'; Encryption='NotRequired'; LocalUser='Any'; RemoteUser='Any'; RemoteMachine='Any'}
+}
+function Get-NetFirewallServiceFilter { [pscustomobject]@{Service='Any'} }
+function Disable-NetFirewallRule {
+    param($Name, $PolicyStore)
+    Assert-Test ($PolicyStore -eq 'PersistentStore') 'only disable local legacy rules'
+    $fake.Disabled += $Name
+}
+function New-NetFirewallRule {
+    param($Name, $LocalPort, $RemotePort, $LocalAddress, $RemoteAddress, $InterfaceAlias, $Program, $Protocol, $Direction)
+    if ($LocalPort -eq $fake.FailRule) { throw 'mock firewall failure' }
+    $pattern = [Management.Automation.WildcardPattern]::new($InterfaceAlias)
+    Assert-Test ($pattern.IsMatch('Local* 10') -and -not $pattern.IsMatch('LocalABC 10')) 'literal interface alias'
+    Assert-Test ($Program -and $Direction -eq 'Inbound') 'inbound program restriction'
+    if ($LocalPort -eq 67) {
+        Assert-Test ($Protocol -eq 'UDP' -and $RemotePort -eq 68 -and !$LocalAddress -and !$RemoteAddress) 'allow DHCP broadcast'
+    } else {
+        Assert-Test ($RemoteAddress -eq '192.168.137.0/24' -and $LocalAddress -eq '192.168.137.1') 'optional rule address scope'
+        Assert-Test (($LocalPort -eq 53 -and $Protocol -eq 'UDP') -or ($LocalPort -eq 8080 -and $Protocol -eq 'TCP')) 'optional service'
+    }
+    $fake.Rules[$Name] = $LocalPort
+    [pscustomobject]@{Name=$Name; InterfaceAlias='Local* 10'}
+}
+function Remove-NetFirewallRule {
+    param($Name)
+    if ($fake.FailureOnStop) { throw 'mock cleanup failure' }
+    if (!$fake.Rules.ContainsKey($Name)) { throw 'mock rule already removed' }
+    $fake.Rules.Remove($Name)
+}
+function Start-Sleep { }
+function Get-NetTCPConnection { $fake.Tcp }
+function Get-NetUDPEndpoint { if ($fake.Ics -eq 'Running') { $fake.Busy } }
+function Get-CimInstance { [pscustomobject]@{State=$fake.Ics; ProcessId=$fake.IcsPid} }
+function Get-Service { [pscustomobject]@{Status=$fake.Ics} }
+function Stop-Service {
+    param($Name, [switch]$Force)
+    Assert-Test ($Name -eq 'SharedAccess' -and -not $Force) 'only pause ICS without force'
+    $fake.Ics = 'Stopped'
+    $fake.IcsStops++
+}
+function Start-Service {
+    param($Name)
+    Assert-Test ($Name -eq 'SharedAccess') 'restore ICS only'
+    $fake.Ics = 'Running'
+    $fake.IcsStarts++
+}
+
+# Refuse to run if production code adds any command not covered by a local
+# test double, except for the allowlisted built-ins and local functions.
+$file = Join-Path $PSScriptRoot '..\win\NetworkState.ps1'
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+Assert-Test (!$errors) 'PowerShell syntax'
+$localNames = @($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst]}, $true) | ForEach-Object { $_.Name })
+foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]}, $true)) {
+    $name = $cmd.GetCommandName()
+    if ($name -in $localNames -or $name -in @('Write-Warning','Out-Null','Where-Object')) { continue }
+    if ($cmd.Extent.Text -eq '& $ConfirmIcsPause') { continue } # Only test-owned callbacks below.
+    $resolved = Get-Command -Name $name -ErrorAction Stop
+    Assert-Test ($resolved.CommandType -eq 'Function' -and $resolved.ScriptBlock.File -eq $PSCommandPath) "missing offline double: $name"
+}
+. $file
+
+$state = New-TestSession
+Enable-HotspotNetwork -State $state -EnableDns -EnableProxy
+Assert-Test ($fake.Rules.Count -eq 3 -and $fake.Nat.Active -and !$state.Restored) 'enable all services'
+Assert-Test ($fake.Links[5].Forwarding -eq 'Enabled' -and $fake.Links[9].Forwarding -eq 'Enabled') 'forwarding enabled'
+Restore-HotspotNetwork $state
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$fake.Rules.Count -and !$fake.Addresses.Count -and !$fake.Nat) 'idempotent rollback'
+Assert-Test ($fake.Links[5].Dhcp -eq 'Enabled' -and $fake.Links[9].Forwarding -eq 'Disabled' -and !$fake.IcsStops) 'original state restored'
+
+$state = New-TestSession
+$fake.Links[9].Forwarding = 'Enabled'
+New-NetIPAddress -InterfaceIndex 5 -IPAddress '192.168.137.1' -PrefixLength 24 -PolicyStore ActiveStore
+Enable-HotspotNetwork $state
+Assert-Test ($fake.Rules.Count -eq 1 -and !$state.AddressAdded) 'minimal defaults'
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and $fake.Links[9].Forwarding -eq 'Enabled' -and $fake.Addresses.Count -eq 1) 'preserve pre-existing settings'
+
+$state = New-TestSession
+$fake.Nat = [pscustomobject]@{Name='DSHHotspot'; InternalIPInterfaceAddressPrefix='192.168.137.0/24'}
+Assert-Failure { Enable-HotspotNetwork $state } 'WinNAT'
+Assert-Test ($state.Restored -and $fake.Nat -and !$fake.Addresses.Count) 'same-name NAT left alone'
+foreach ($prefix in @('192.168.0.0/16','192.168.136.0/23','192.168.137.128/25','192.168.137.42/32')) {
+    $state = New-TestSession
+    $fake.Routes += [pscustomobject]@{InterfaceIndex=9; DestinationPrefix=$prefix}
+    Assert-Failure { Enable-HotspotNetwork $state } '冲突'
+    Assert-Test ($state.Restored -and !$fake.Nat) "refuse overlapping route $prefix"
+}
+$state = New-TestSession
+$fake.Addresses = @([pscustomobject]@{InterfaceIndex=5; IPAddress='10.11.1.1'; PrefixLength=24})
+Assert-Failure { Enable-HotspotNetwork $state } '未覆盖'
+Assert-Test ($fake.Addresses[0].IPAddress -eq '10.11.1.1') 'unrelated AP address preserved'
+
+# A disconnected WFD interface can retain the same tentative gateway as the
+# new adapter. Keep it untouched across startup failures and repeated toggles.
+$state = New-TestSession
+$fake.Links[17] = [pscustomobject]@{ InterfaceIndex=17; ConnectionState='Disconnected' }
+$fake.Addresses = @([pscustomobject]@{InterfaceIndex=17; IPAddress=$state.Gateway; PrefixLength=24; AddressState='Tentative'})
+$fake.Routes += [pscustomobject]@{InterfaceIndex=17; DestinationPrefix=$state.Subnet; State='Alive'}
+$fake.FailRule = 67
+Assert-Failure { Enable-HotspotNetwork $state } 'mock firewall failure'
+Assert-Test ($state.Restored -and $fake.Addresses.Count -eq 1 -and $fake.Addresses[0].InterfaceIndex -eq 17) 'do not remove a stale gateway on a different adapter'
+$fake.FailRule = 0
+foreach ($pass in 1..2) {
+    $state = New-HotspotNetworkState -HotspotIndex 5 -UpstreamIndex 9
+    Enable-HotspotNetwork $state
+    Assert-Test ($fake.Addresses.Count -eq 2 -and $fake.Rules.Count -eq 1) 'repeated activation with disconnected WFD'
+    Restore-HotspotNetwork $state
+    Assert-Test ($state.Restored -and !$fake.Nat -and !$fake.Rules.Count -and $fake.Addresses.Count -eq 1 -and $fake.Addresses[0].InterfaceIndex -eq 17) 'repeated stop preserves foreign address'
+}
+foreach ($ifIndex in 9,42) {
+    foreach ($addressState in 'Preferred','Tentative','Deprecated') {
+        $state = New-TestSession
+        $fake.Addresses = @([pscustomobject]@{InterfaceIndex=$ifIndex; IPAddress=$state.Gateway; PrefixLength=24; AddressState=$addressState})
+        Assert-Failure { Enable-HotspotNetwork $state } '冲突'
+        Assert-Test ($state.Restored -and !$fake.Nat -and $fake.Addresses.Count -eq 1) 'connected and unknown interface conflicts preserved'
+    }
+    $state = New-TestSession
+    $fake.Routes += [pscustomobject]@{InterfaceIndex=$ifIndex; DestinationPrefix=$state.Subnet; State='Probe'}
+    Assert-Failure { Enable-HotspotNetwork $state } '冲突'
+}
+$state = New-TestSession
+$fake.Routes += [pscustomobject]@{InterfaceIndex=9; DestinationPrefix=$state.Subnet; State='Dead'}
+$fake.Routes += [pscustomobject]@{InterfaceIndex=9; DestinationPrefix=$state.Subnet; State='Alive'; ValidLifetime=[TimeSpan]::Zero}
+foreach ($invalid in 'Invalid','Duplicate') {
+    $fake.Addresses += [pscustomobject]@{InterfaceIndex=9; IPAddress=$state.Gateway; PrefixLength=24; AddressState=$invalid}
+}
+Assert-HotspotAvailable $state
+$fake.Links[9].ConnectionState = 'Disconnected'
+Assert-Failure { Enable-HotspotNetwork $state } '上联网卡已断开'
+Assert-Test ($state.Restored -and !$fake.Nat -and !$fake.Rules.Count) 'lost upstream caught before mutation'
+
+$occupied = [pscustomobject]@{LocalPort=67; LocalAddress='0.0.0.0'; OwningProcess=50}
+$state = New-TestSession
+$fake.Busy = @($occupied)
+Assert-Failure { Enable-HotspotNetwork $state } '系统共享占用热点端口'
+Assert-Test (!$fake.IcsStops -and $state.Restored) 'pause requires consent'
+foreach ($response in @({$false}, {'yes'}, {}, {$true; $true})) {
+    $state = New-TestSession
+    $fake.Busy = @($occupied)
+    Assert-Failure { Enable-HotspotNetwork $state -ConfirmIcsPause $response } '未同意'
+    Assert-Test (!$fake.IcsStops -and !$fake.IcsStarts -and !$fake.Nat -and $state.Restored) 'only a single explicit true is consent'
+}
+$state = New-TestSession
+$fake.Busy = @($occupied)
+Enable-HotspotNetwork $state -ConfirmIcsPause { $fake.Prompts++; return $true }
+Assert-Test ($fake.Prompts -eq 1 -and $fake.IcsStops -eq 1 -and $state.IcsPaused) 'one-time consent'
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and $fake.IcsStarts -eq 1) 'restore original ICS state after consent'
+$state = New-TestSession
+$fake.Busy = @($occupied)
+Enable-HotspotNetwork $state -ConfirmIcsPause { $fake.Busy = @(); return $true }
+Assert-Test (!$fake.IcsStops -and !$state.IcsPaused -and $fake.Nat.Active) 'port freed during consent'
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$fake.IcsStarts) 'do not start an unchanged ICS service'
+$state = New-TestSession
+Enable-HotspotNetwork $state -ConfirmIcsPause { throw 'unexpected prompt for free ports' }
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$fake.IcsStops) 'free ports skip confirmation'
+$state = New-TestSession
+$fake.Busy = @($occupied)
+Enable-HotspotNetwork $state -AllowIcsPause -ConfirmIcsPause { throw 'unexpected prompt after prior consent' }
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and $fake.IcsStops -eq 1 -and $fake.IcsStarts -eq 1) 'prior consent skips confirmation'
+foreach ($change in @(
+    @{Pattern='其他程序'; Action={ $fake.Busy += [pscustomobject]@{LocalPort=53; LocalAddress='0.0.0.0'; OwningProcess=99}; $true }},
+    @{Pattern='TCP 8080'; Action={ $fake.Tcp = @([pscustomobject]@{LocalPort=8080; LocalAddress='0.0.0.0'}); $true }},
+    @{Pattern='服务已重新启动'; Action={ $fake.IcsPid = 99; $fake.Busy = @([pscustomobject]@{LocalPort=67; LocalAddress='0.0.0.0'; OwningProcess=99}); $true }},
+    @{Pattern='已变化'; Action={ $fake.Adapter.InterfaceGuid = 'replacement'; $true }},
+    @{Pattern='已变化'; Action={ $fake.Adapter.Status = 'Down'; $true }},
+    @{Pattern='已变化'; Action={ $fake.Links[9].InterfaceAlias = 'replacement'; $true }},
+    @{Pattern='冲突'; Action={ $fake.Routes += [pscustomobject]@{InterfaceIndex=9; DestinationPrefix='192.168.137.0/24'}; $true }}
+)) {
+    $state = New-TestSession
+    $fake.Busy = @($occupied)
+    Assert-Failure { Enable-HotspotNetwork $state -EnableDns -EnableProxy -ConfirmIcsPause $change.Action } $change.Pattern
+    Assert-Test ($state.Restored -and !$fake.IcsStops -and !$fake.IcsStarts -and !$fake.Nat) 'revalidate ownership before pausing ICS'
+}
+$state = New-TestSession
+$fake.Busy = @([pscustomobject]@{LocalPort=67; LocalAddress='192.168.137.1'; OwningProcess=999})
+Assert-Failure { Enable-HotspotNetwork $state -ConfirmIcsPause { throw 'unexpected prompt for foreign port' } } '其他程序'
+Assert-Test (!$fake.IcsStops) 'foreign listener left alone'
+$state = New-TestSession
+$fake.Busy = @($occupied)
+$fake.FailRule = 53
+Assert-Failure { Enable-HotspotNetwork $state -AllowIcsPause -EnableDns } 'mock firewall failure'
+Assert-Test ($state.Restored -and $fake.IcsStops -eq 1 -and $fake.IcsStarts -eq 1 -and !$fake.Rules.Count -and !$fake.Nat -and !$fake.Addresses.Count) 'failed startup rolled back'
+
+$state = New-TestSession
+$fake.BadBinding = $true
+Assert-Failure { Enable-HotspotNetwork $state } '未正确绑定'
+Assert-Test ($state.Restored -and !$fake.Rules.Count) 'invalid binding rolled back'
+$state = New-TestSession
+Enable-HotspotNetwork $state
+$fake.Links.Remove(9)
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$fake.Rules.Count) 'vanished PPP interface does not block reconnect'
+$state = New-TestSession
+Enable-HotspotNetwork $state
+$fake.FailureOnStop = $true
+Restore-HotspotNetwork $state
+Assert-Test (!$state.Restored -and $state.RestoreErrors.Count -eq 1 -and !$fake.Nat -and !$fake.Addresses.Count) 'cleanup errors do not block other restoration'
+$fake.FailureOnStop = $false
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$fake.Rules.Count) 'partial cleanup retry'
+
+$state = New-TestSession
+Enable-HotspotNetwork $state -EnableDns
+$fake.Rules.Remove($state.Rules[0])
+$fake.Rules['unrelated'] = 67
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and $fake.Rules.Count -eq 1 -and $fake.Rules.ContainsKey('unrelated')) 'externally removed rule does not prevent cleanup'
+
+$state = New-TestSession
+Enable-HotspotNetwork $state
+$fake.Nat.InstanceID = 'replacement'
+Restore-HotspotNetwork $state
+Assert-Test (!$state.Restored -and $fake.Nat.InstanceID -eq 'replacement' -and !$fake.Rules.Count) 'same-name replacement NAT not removed'
+
+$old = [pscustomobject]@{
+    Name=[guid]::NewGuid().ToString('B'); DisplayName='DSH-Hotspot-DHCP'; Enabled='True'
+    Action='Allow'; Direction='Inbound'; Profile='Any'; PolicyStoreSourceType='Local'; EdgeTraversalPolicy='Block'
+}
+$state = New-TestSession
+$fake.Legacy = @($old)
+Enable-HotspotNetwork $state
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and $fake.Disabled.Count -eq 1 -and $fake.Disabled[0] -eq $old.Name) 'disable only exact legacy match'
+$state = New-TestSession
+$old.PolicyStoreSourceType = 'GroupPolicy'
+$fake.Legacy = @($old)
+Assert-Failure { Enable-HotspotNetwork $state } '归属'
+Assert-Test (!$fake.Disabled.Count -and !$fake.Nat) 'unrecognized rule preserved'
+Write-Output 'NetworkState offline tests passed.'

@@ -1,0 +1,25 @@
+# Local state, old captures and per-device settings
+*.log
+*.etl
+*.txt
+*.flag
+*.tmp
+*.pcap
+*.pcapng
+*.user
+*.lnk
+*.zip
+*.pfx
+*.pem
+.env
+.env.*
+config.json
+state.json
+stop.json
+allow-ics.json
+leases.json
+dist/
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db
