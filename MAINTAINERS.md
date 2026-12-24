@@ -9,7 +9,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\win\Hotspot.ps1 -CheckNetwork
 ```
 
-第一条命令逐组启动新进程，检查语法、配置保护、PPPoE、无线电、路由、DHCP、可选服务、共享授权、恢复、二维码和窗口。网络查询只读，故障和服务变更使用模拟对象。附加 `-DecodeQr` 可用已安装的 Python、OpenCV 和 NumPy 做独立二维码解码。第二条命令显示当前电脑的预检结果，使用自动识别和默认 DNS。遇到未拨号等情况会输出中文提示，不进行拨号或联网测速。
+第一条命令逐组启动新进程，检查语法、配置保护、PPPoE、无线电、路由、DHCP、可选服务、共享授权、恢复、二维码和窗口。网络查询只读，故障和服务变更使用模拟对象。附加 `-DecodeQr` 可用已安装的 Python、OpenCV 和 NumPy 做独立二维码解码。无交互桌面的 CI 环境可附加 `-SkipLayout` 跳过 WPF 窗口检查（`.github/workflows/tests.yml` 即如此调用）。第二条命令显示当前电脑的预检结果，使用自动识别和默认 DNS。遇到未拨号等情况会输出中文提示，不进行拨号或联网测速。
 
 ## 明确选择后才运行的无线硬件测试
 

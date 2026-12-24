@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="PPPoE Hotspot">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0F766E"/>
+      <stop offset="1" stop-color="#115E59"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="28" stroke-linecap="round">
+    <path d="M144 230a160 160 0 0 1 224 0"/>
+    <path d="M188 278a98 98 0 0 1 136 0"/>
+    <path d="M232 326a40 40 0 0 1 48 0"/>
+  </g>
+  <circle cx="256" cy="372" r="26" fill="#FFFFFF"/>
+</svg>

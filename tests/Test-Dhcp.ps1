@@ -177,6 +177,11 @@ try {
 }
 finally {
     $lease = Join-Path $folder 'leases.txt'
-    if (Test-Path -LiteralPath $lease -PathType Leaf) { Remove-Item -LiteralPath $lease }
-    [System.IO.Directory]::Delete($folder, $false)
+    if (Test-Path -LiteralPath $lease -PathType Leaf) { Remove-Item -LiteralPath $lease -Force }
+    # File.Replace can leave a delete-pending entry briefly on some filter drivers.
+    for ($attempt = 0; $attempt -lt 20 -and (Test-Path -LiteralPath $folder); $attempt++) {
+        try { [System.IO.Directory]::Delete($folder, $false); break }
+        catch [System.IO.IOException] { Start-Sleep -Milliseconds 100 }
+    }
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 }

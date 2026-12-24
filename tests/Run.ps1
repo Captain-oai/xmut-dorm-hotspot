@@ -1,6 +1,6 @@
-﻿# Run every suite in a fresh Windows PowerShell process. Never run the privileged host.
+# Run every suite in a fresh Windows PowerShell process. Never run the privileged host.
 #Requires -Version 5.1
-param([switch]$DecodeQr)
+param([switch]$DecodeQr, [switch]$SkipLayout)
 $ErrorActionPreference = 'Stop'
 $base = Split-Path -Parent $PSScriptRoot
 $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -18,6 +18,8 @@ foreach ($name in 'Settings','RasBroadband','Upstream','WifiRadio','Wireless','D
     & $shell -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Test-$name.ps1") @extra
     if ($LASTEXITCODE -ne 0) { throw "$name failed." }
 }
-& $shell -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $base 'win\Hotspot.ps1') -CheckLayout
-if ($LASTEXITCODE -ne 0) { throw 'Hotspot UI check failed.' }
+if ($SkipLayout) { Write-Output 'Skipped WPF layout check (-SkipLayout).' } else {
+    & $shell -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $base 'win\Hotspot.ps1') -CheckLayout
+    if ($LASTEXITCODE -ne 0) { throw 'Hotspot UI check failed.' }
+}
 Write-Output 'All checks passed. No hotspot was started.'

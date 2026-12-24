@@ -11,16 +11,19 @@ $zip = Join-Path $OutputDirectory 'PPPoE-Hotspot-Windows.zip'
 $sourceZip = Join-Path $OutputDirectory 'PPPoE-Hotspot-Source.zip'
 $manifest = Join-Path $OutputDirectory 'SHA256SUMS.txt'
 $public = @(
-    'Hotspot.cmd','README.md','LICENSE',
+    'Hotspot.cmd','README.md','README.en.md','LICENSE',
     'win/Hotspot.cmd','win/Hotspot.ps1','win/Hotspot.xaml','win/Common.ps1',
     'win/Activate-Hotspot.ps1','win/NetworkState.ps1','win/Upstream.ps1',
     'win/Wireless.ps1','win/WifiRadio.cs',
     'win/DhcpSrv.cs','win/NetAux.cs','win/RasBroadband.cs','win/WifiQr.cs',
     'win/hotspot_launch.ps1','win/hotspot_toggle.ps1',
-    'docs/client-android.md','docs/client-ios.md','docs/performance.md','docs/window.png'
+    'docs/client-android.md','docs/client-ios.md','docs/performance.md',
+    'docs/logo.svg','docs/window.png'
 )
 $extra = @(
-    'Build-StudentBundle.ps1','MAINTAINERS.md',
+    'Build-StudentBundle.ps1','MAINTAINERS.md','CONTRIBUTING.md','SECURITY.md','CHANGELOG.md',
+    'docs/social-preview.png','.github/workflows/tests.yml',
+    '.github/ISSUE_TEMPLATE/bug_report.md','.github/ISSUE_TEMPLATE/feature_request.md','.github/PULL_REQUEST_TEMPLATE.md',
     'tests/Test-Wireless.ps1','tests/Test-WifiRadio.ps1','tests/Test-WfdHardware.ps1',
     '.gitignore','.gitattributes','tests/Run.ps1','tests/Test-Dhcp.ps1',
     'tests/Test-NetAux.ps1','tests/Test-NetworkState.ps1','tests/Test-RasBroadband.ps1',
