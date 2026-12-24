@@ -9,13 +9,13 @@
 
 Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 
-[![Release](https://img.shields.io/github/v/release/Captain-oai/xmut-dorm-wifi?display_name=tag&sort=semver)](https://github.com/Captain-oai/xmut-dorm-wifi/releases)
-[![Stars](https://img.shields.io/github/stars/Captain-oai/xmut-dorm-wifi?style=flat)](https://github.com/Captain-oai/xmut-dorm-wifi/stargazers)
-[![License](https://img.shields.io/github/license/Captain-oai/xmut-dorm-wifi?style=flat)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Captain-oai/xmut-dorm-hotspot?display_name=tag&sort=semver)](https://github.com/Captain-oai/xmut-dorm-hotspot/releases)
+[![Stars](https://img.shields.io/github/stars/Captain-oai/xmut-dorm-hotspot?style=flat)](https://github.com/Captain-oai/xmut-dorm-hotspot/stargazers)
+[![License](https://img.shields.io/github/license/Captain-oai/xmut-dorm-hotspot?style=flat)](LICENSE)
 ![Windows](https://img.shields.io/badge/Windows-11-0078D4?logo=windows&logoColor=white)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)
 
-[使用说明](#三分钟上手) · [下载](https://github.com/Captain-oai/xmut-dorm-wifi/releases/latest) · [常见问题](#常见问题) · [开发与验证](#开发与验证) · [English](README.en.md)
+[使用说明](#三分钟上手) · [下载](https://github.com/Captain-oai/xmut-dorm-hotspot/releases/latest) · [常见问题](#常见问题) · [开发与验证](#开发与验证) · [English](README.en.md)
 
 </div>
 
@@ -171,17 +171,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 
 如需用独立工具验证二维码，可在安装了 Python 3、OpenCV 与 NumPy 的开发环境中运行同一命令并附加 `-DecodeQr`。日常使用和默认测试均不依赖 Python。
 
-维护与验收清单见 [MAINTAINERS.md](https://github.com/Captain-oai/xmut-dorm-wifi/blob/main/MAINTAINERS.md)；打包本地交付包：
+维护与验收清单见 [MAINTAINERS.md](https://github.com/Captain-oai/xmut-dorm-hotspot/blob/main/MAINTAINERS.md)；打包本地交付包：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory .\dist
 ```
 
-发布前请确认没有把运行目录、日志、抓包、旧 Git 历史或旧版系统修改脚本带入仓库。更多说明见 [CONTRIBUTING.md](https://github.com/Captain-oai/xmut-dorm-wifi/blob/main/CONTRIBUTING.md)。
+发布前请确认没有把运行目录、日志、抓包、旧 Git 历史或旧版系统修改脚本带入仓库。更多说明见 [CONTRIBUTING.md](https://github.com/Captain-oai/xmut-dorm-hotspot/blob/main/CONTRIBUTING.md)。
 
 ## 参与贡献
 
-欢迎提交 Issue 和 Pull Request。提交前请先运行上面的离线测试，并在描述中说明 Windows 版本、无线网卡型号和复现步骤；不要附带密码、二维码、原始抓包或含个人信息的日志。详见 [CONTRIBUTING.md](https://github.com/Captain-oai/xmut-dorm-wifi/blob/main/CONTRIBUTING.md)。
+欢迎提交 Issue 和 Pull Request。提交前请先运行上面的离线测试，并在描述中说明 Windows 版本、无线网卡型号和复现步骤；不要附带密码、二维码、原始抓包或含个人信息的日志。详见 [CONTRIBUTING.md](https://github.com/Captain-oai/xmut-dorm-hotspot/blob/main/CONTRIBUTING.md)。
 
 ## 许可证与声明
 

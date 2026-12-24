@@ -2,7 +2,7 @@
 
 Share an existing Windows PPPoE connection with phones and tablets over Wi‑Fi.
 
-[简体中文](README.md) · [Download](https://github.com/Captain-oai/xmut-dorm-wifi/releases/latest) · [License](LICENSE)
+[简体中文](README.md) · [Download](https://github.com/Captain-oai/xmut-dorm-hotspot/releases/latest) · [License](LICENSE)
 
 ## Background
 
@@ -52,7 +52,7 @@ See the Chinese README and [docs/](docs/) for detailed guides and troubleshootin
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 ```
 
-The offline checks require no administrator rights and do not start a hotspot or modify network settings. See [MAINTAINERS.md](https://github.com/Captain-oai/xmut-dorm-wifi/blob/main/MAINTAINERS.md) for hardware and end-to-end acceptance steps.
+The offline checks require no administrator rights and do not start a hotspot or modify network settings. See [MAINTAINERS.md](https://github.com/Captain-oai/xmut-dorm-hotspot/blob/main/MAINTAINERS.md) for hardware and end-to-end acceptance steps.
 
 ## License
 
