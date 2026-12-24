@@ -18,7 +18,7 @@ state.json
 stop.json
 allow-ics.json
 leases.json
-dist/
+dist*/
 .vs/
 .vscode/
 .DS_Store
