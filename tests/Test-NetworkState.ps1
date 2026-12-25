@@ -56,15 +56,32 @@ function Remove-NetIPAddress {
     Assert-Test ($InterfaceIndex -eq 5 -and $IPAddress -eq '192.168.137.1' -and $PolicyStore -eq 'ActiveStore') 'address removal scope'
     $fake.Addresses = @($fake.Addresses | Where-Object { $_.InterfaceIndex -ne $InterfaceIndex -or $_.IPAddress -ne $IPAddress })
 }
+function Save-HotspotRecoveryRecord($State) {
+    if ($State.Journaled) {
+        Assert-Test ($fake.Intent -ceq $State.NatName -and $fake.Nat.InstanceID -eq $State.NatInstance) 'record created instance'
+        $fake.Checkpoint = $State.NatInstance
+    } else {
+        Assert-Test (!$fake.Nat -and !$fake.Intent -and $State.NatName -ceq ('DSHHotspot-' + $State.Id)) 'unique session name'
+        $fake.Intent = $State.NatName
+        $State.Journaled = $true
+    }
+}
+function Clear-HotspotRecoveryRecord($Id) {
+    Assert-Test (!$fake.Nat -and $fake.Intent -ceq ('DSHHotspot-' + $Id)) 'clear only the finished session'
+    $fake.Intent = $null
+}
+function Assert-HotspotNatOwner($Nat,$Name,$Instance) {
+    if ($Nat.Name -cne $Name -or $Instance -cne $Nat.InstanceID -or $Nat.InternalIPInterfaceAddressPrefix -ne '192.168.137.0/24') { throw 'changed NAT' }
+}
 function New-NetNat {
     param($Name, $InternalIPInterfaceAddressPrefix)
-    Assert-Test (-not $fake.Nat) 'no existing NAT'
+    Assert-Test (-not $fake.Nat -and $fake.Intent -ceq $Name) 'no existing NAT and intent already stored'
     $fake.Nat = [pscustomobject]@{Name=$Name; InstanceID='test-nat'; InternalIPInterfaceAddressPrefix=$InternalIPInterfaceAddressPrefix; Active=$true}
     $fake.Nat
 }
 function Remove-NetNat {
     param($InputObject)
-    Assert-Test ($InputObject.Name -eq 'DSHHotspot' -and $InputObject.InternalIPInterfaceAddressPrefix -eq '192.168.137.0/24') 'NAT ownership'
+    Assert-Test ($InputObject.Name -ceq $fake.Intent -and $InputObject.InternalIPInterfaceAddressPrefix -eq '192.168.137.0/24') 'NAT ownership'
     $fake.Nat = $null
 }
 function Get-NetFirewallRule {
@@ -108,8 +125,16 @@ function New-NetFirewallRule {
     $fake.Rules[$Name] = $LocalPort
     [pscustomobject]@{Name=$Name; InterfaceAlias='Local* 10'}
 }
+function Remove-HotspotRecoveryRules($Id,$Services,$Alias,$Program) {
+    Assert-Test ($Alias -ceq 'Local* 10' -and $Program) 'validate bound rules even on a normal stop'
+    foreach ($svc in $Services) {
+        $name = "DSH-$Id-$svc"
+        if ($fake.Rules.ContainsKey($name)) { Remove-NetFirewallRule -InputObject ([pscustomobject]@{Name=$name}) }
+    }
+}
 function Remove-NetFirewallRule {
-    param($Name)
+    param($InputObject)
+    $Name=$InputObject.Name
     if ($fake.FailureOnStop) { throw 'mock cleanup failure' }
     if (!$fake.Rules.ContainsKey($Name)) { throw 'mock rule already removed' }
     $fake.Rules.Remove($Name)
@@ -151,11 +176,11 @@ foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.
 
 $state = New-TestSession
 Enable-HotspotNetwork -State $state -EnableDns -EnableProxy
-Assert-Test ($fake.Rules.Count -eq 3 -and $fake.Nat.Active -and !$state.Restored) 'enable all services'
+Assert-Test ($fake.Rules.Count -eq 3 -and $fake.Nat.Active -and !$state.Restored -and $fake.Checkpoint -eq 'test-nat') 'enable all services'
 Assert-Test ($fake.Links[5].Forwarding -eq 'Enabled' -and $fake.Links[9].Forwarding -eq 'Enabled') 'forwarding enabled'
 Restore-HotspotNetwork $state
 Restore-HotspotNetwork $state
-Assert-Test ($state.Restored -and !$fake.Rules.Count -and !$fake.Addresses.Count -and !$fake.Nat) 'idempotent rollback'
+Assert-Test ($state.Restored -and !$fake.Rules.Count -and !$fake.Addresses.Count -and !$fake.Nat -and !$fake.Intent) 'idempotent rollback'
 Assert-Test ($fake.Links[5].Dhcp -eq 'Enabled' -and $fake.Links[9].Forwarding -eq 'Disabled' -and !$fake.IcsStops) 'original state restored'
 
 $state = New-TestSession
@@ -305,7 +330,7 @@ $state = New-TestSession
 Enable-HotspotNetwork $state
 $fake.Nat.InstanceID = 'replacement'
 Restore-HotspotNetwork $state
-Assert-Test (!$state.Restored -and $fake.Nat.InstanceID -eq 'replacement' -and !$fake.Rules.Count) 'same-name replacement NAT not removed'
+Assert-Test (!$state.Restored -and $fake.Intent -and $fake.Nat.InstanceID -eq 'replacement' -and !$fake.Rules.Count) 'same-name replacement NAT not removed'
 
 $old = [pscustomobject]@{
     Name=[guid]::NewGuid().ToString('B'); DisplayName='DSH-Hotspot-DHCP'; Enabled='True'

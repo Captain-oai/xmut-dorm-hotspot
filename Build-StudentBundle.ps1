@@ -14,7 +14,7 @@ $public = @(
     'Hotspot.cmd','README.md','README.en.md','LICENSE',
     'win/Hotspot.cmd','win/Hotspot.ps1','win/Hotspot.xaml','win/Common.ps1',
     'win/Activate-Hotspot.ps1','win/NetworkState.ps1','win/Upstream.ps1',
-    'win/Wireless.ps1','win/WifiRadio.cs',
+    'win/Wireless.ps1','win/WifiRadio.cs','win/Recovery.ps1','win/RecoveryRules.ps1',
     'win/DhcpSrv.cs','win/NetAux.cs','win/RasBroadband.cs','win/WifiQr.cs',
     'win/hotspot_launch.ps1','win/hotspot_toggle.ps1',
     'docs/client-android.md','docs/client-ios.md','docs/performance.md',
@@ -25,6 +25,7 @@ $extra = @(
     'docs/social-preview.png','.github/workflows/tests.yml',
     '.github/ISSUE_TEMPLATE/bug_report.md','.github/ISSUE_TEMPLATE/feature_request.md','.github/PULL_REQUEST_TEMPLATE.md',
     'tests/Test-Wireless.ps1','tests/Test-WifiRadio.ps1','tests/Test-WfdHardware.ps1',
+    'tests/Test-Recovery.ps1','tests/Test-RecoveryRules.ps1',
     '.gitignore','.gitattributes','tests/Run.ps1','tests/Test-Dhcp.ps1',
     'tests/Test-NetAux.ps1','tests/Test-NetworkState.ps1','tests/Test-RasBroadband.ps1',
     'tests/Test-Settings.ps1','tests/Test-Upstream.ps1','tests/Test-Session.ps1','tests/Test-WifiQr.ps1'
@@ -75,7 +76,7 @@ function Write-VerifiedBundle([string]$Path, [string[]]$Files) {
     try {
         foreach ($file in $Files) {
             $entry = $archive.CreateEntry(('PPPoE-Hotspot/' + $file))
-            $entry.LastWriteTime = [DateTimeOffset]::new(2026,12,24,0,0,0,[TimeSpan]::Zero)
+            $entry.LastWriteTime = [DateTimeOffset]::new(2026,12,25,0,0,0,[TimeSpan]::Zero)
             $stream = $entry.Open()
             try { $stream.Write($contents[$file],0,$contents[$file].Length) } finally { $stream.Dispose() }
         }

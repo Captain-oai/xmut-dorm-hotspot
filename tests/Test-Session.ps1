@@ -75,7 +75,7 @@ function Get-HotspotUplink([string]$Alias) {
 }
 function New-HotspotNetworkState($HotspotIndex,$UpstreamIndex) {
     if ($HotspotIndex -ne 73 -or $UpstreamIndex -ne 54) { throw 'Incorrect interface' }
-    [pscustomobject]@{ Restored=$false }
+    [pscustomobject]@{ Restored=$false; NatName='DSHHotspot-00000000000000000000000000000001'; NatInstance='session-instance' }
 }
 function Enable-HotspotNetwork($State,[switch]$EnableDns,[switch]$EnableProxy,[switch]$AllowIcsPause,[scriptblock]$ConfirmIcsPause) {
     if ($EnableProxy -or $AllowIcsPause -or [bool]$EnableDns -ne $script:failDns) { throw 'Unexpected switch state' }
@@ -85,7 +85,8 @@ function Get-NetIPAddress($InterfaceIndex,$AddressFamily,$ErrorAction) {
     [pscustomobject]@{IPAddress='192.168.137.1'; PrefixLength=24; AddressState='Preferred'}
 }
 function Get-NetNat($Name,$ErrorAction) {
-    [pscustomobject]@{Active=$true; InternalIPInterfaceAddressPrefix='192.168.137.0/24'}
+    if ($Name -cne 'DSHHotspot-00000000000000000000000000000001') { throw 'Monitor must use this session NAT' }
+    [pscustomobject]@{Active=$true; InstanceID='session-instance'; InternalIPInterfaceAddressPrefix='192.168.137.0/24'}
 }
 function Restore-HotspotNetwork($State) {
     if ([DshDhcp]::IsRunning -or $script:ap.Status -ne 'Started') { throw 'Invalid rollback order' }

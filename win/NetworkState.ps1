@@ -7,10 +7,12 @@ function New-HotspotNetworkState {
         [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$UpstreamIndex
     )
     if ($HotspotIndex -eq $UpstreamIndex) { throw '热点与上联网卡不能相同。' }
+    $id = [guid]::NewGuid().ToString('N')
     [pscustomobject]@{
         HotspotIndex = $HotspotIndex; UpstreamIndex = $UpstreamIndex
-        Gateway = '192.168.137.1'; Subnet = '192.168.137.0/24'; NatName = 'DSHHotspot'
-        Id = [guid]::NewGuid().ToString('N')
+        Gateway = '192.168.137.1'; Subnet = '192.168.137.0/24'; NatName = "DSHHotspot-$id"
+        Id = $id; Journaled = $false; Services = @()
+        Program = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
         Started = $false; Restored = $true; RestoreErrors = @()
         HotspotGuid = $null; HotspotAlias = $null
         IcsPaused = $false; AddressAdded = $false; RestoreDhcp = $false
@@ -153,7 +155,7 @@ function Add-HotspotRule {
         Name = $id; DisplayName = $id; Direction = 'Inbound'; Action = 'Allow'
         PolicyStore = 'PersistentStore'; Protocol = $Protocol; LocalPort = $Port
         InterfaceAlias = [Management.Automation.WildcardPattern]::Escape($State.HotspotAlias)
-        Program = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        Program = $State.Program
         ErrorAction = 'Stop'
     }
     if ($Service -eq 'DHCP') {
@@ -164,9 +166,15 @@ function Add-HotspotRule {
         $options.RemoteAddress = $State.Subnet
     }
     $rule = New-NetFirewallRule @options
+    # Undo an invalid response immediately using the just-created object.
+    try {
+        $bound = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+        if (($bound.InterfaceAlias -join ',') -ne $State.HotspotAlias) { throw "防火墙规则 $Service 未正确绑定到热点网卡。" }
+    } catch {
+        Remove-NetFirewallRule -InputObject $rule -Confirm:$false -ErrorAction Stop | Out-Null
+        throw
+    }
     $State.Rules += $id
-    $bound = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-    if (($bound.InterfaceAlias -join ',') -ne $State.HotspotAlias) { throw "防火墙规则 $Service 未正确绑定到热点网卡。" }
 }
 
 function Enable-HotspotNetwork {
@@ -241,9 +249,17 @@ function Enable-HotspotNetwork {
             Start-Sleep -Milliseconds 250
         }
         if (-not $gateway) { throw '热点网关地址未通过检查，可能存在地址冲突。' }
+        # Write intent first. The unpredictable NAT name also identifies the
+        # narrow crash window before New-NetNat returns its instance ID.
+        $State.Services = @('DHCP')
+        if ($EnableDns) { $State.Services += 'DNS' }
+        if ($EnableProxy) { $State.Services += 'Proxy' }
+        Save-HotspotRecoveryRecord $State
+        Assert-HotspotAvailable $State
         $nat = New-NetNat -Name $State.NatName -InternalIPInterfaceAddressPrefix $State.Subnet -ErrorAction Stop
-        $State.NatInstance = $nat.InstanceID
+        $State.NatInstance = [string]$nat.InstanceID
         $State.NatCreated = $true
+        Save-HotspotRecoveryRecord $State
         if (-not $nat.Active) { throw 'WinNAT 未激活。' }
         foreach ($index in @($State.HotspotIndex, $State.UpstreamIndex)) {
             $link = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
@@ -266,29 +282,18 @@ function Restore-HotspotNetwork {
     param([Parameter(Mandatory)]$State)
     if ($State.Restored) { return }
     $State.RestoreErrors = @()
-    foreach ($id in @($State.Rules)) {
+    if ($State.Rules.Count) {
         try {
-            try {
-                Remove-NetFirewallRule -PolicyStore PersistentStore -Name $id -Confirm:$false -ErrorAction Stop
-            } catch {
-                # Another tool may have removed this rule first. Verify with a
-                # wildcard read (zero matches is valid), never a wildcard delete.
-                $failure = $_
-                $remaining = Get-NetFirewallRule -PolicyStore PersistentStore -Name "DSH-$($State.Id)-*" -ErrorAction Stop |
-                    Where-Object { $_.Name -eq $id }
-                if ($remaining) { throw $failure }
-            }
-            $State.Rules = @($State.Rules | Where-Object { $_ -ne $id })
-        } catch { $State.RestoreErrors += "防火墙 $id $($_.Exception.Message)" }
+            $created = @($State.Services | Where-Object { "DSH-$($State.Id)-$_" -cin $State.Rules })
+            Remove-HotspotRecoveryRules -Id $State.Id -Services $created -Alias $State.HotspotAlias -Program $State.Program
+            $State.Rules = @()
+        } catch { $State.RestoreErrors += "防火墙 $($_.Exception.Message)" }
     }
     if ($State.NatCreated) {
         try {
             $nat = Get-NetNat -ErrorAction Stop | Where-Object { $_.Name -eq $State.NatName }
             if ($nat) {
-                if ($nat.InternalIPInterfaceAddressPrefix -ne $State.Subnet -or
-                    ($State.NatInstance -and $nat.InstanceID -ne $State.NatInstance)) {
-                    throw '同名 NAT 的标识或配置已变化，未移除。'
-                }
+                Assert-HotspotNatOwner $nat $State.NatName $State.NatInstance
                 Remove-NetNat -InputObject $nat -Confirm:$false -ErrorAction Stop
             }
             $State.NatCreated = $false
@@ -340,6 +345,12 @@ function Restore-HotspotNetwork {
             }
             $State.IcsPaused = $false
         } catch { $State.RestoreErrors += "系统共享 $($_.Exception.Message)" }
+    }
+    if ($State.Journaled -and !$State.NatCreated -and !$State.Rules.Count) {
+        try {
+            Clear-HotspotRecoveryRecord $State.Id
+            $State.Journaled = $false
+        } catch { $State.RestoreErrors += "恢复记录 $($_.Exception.Message)" }
     }
     $State.Restored = $State.RestoreErrors.Count -eq 0
     foreach ($message in $State.RestoreErrors) { Write-Warning $message }

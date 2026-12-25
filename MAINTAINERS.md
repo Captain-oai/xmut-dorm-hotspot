@@ -1,4 +1,4 @@
-# 宽带热点 v1.0.0 维护与验收
+# 宽带热点 v1.0.1 维护与验收
 
 学生日常使用请看 [使用说明](README.md)。此文档供维护者在 Windows 11 上复测和本地打包。运行环境是 Windows PowerShell 5.1。所有命令在源码根目录执行。
 
@@ -9,7 +9,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\win\Hotspot.ps1 -CheckNetwork
 ```
 
-第一条命令逐组启动新进程，检查语法、配置保护、PPPoE、无线电、路由、DHCP、可选服务、共享授权、恢复、二维码和窗口。网络查询只读，故障和服务变更使用模拟对象。附加 `-DecodeQr` 可用已安装的 Python、OpenCV 和 NumPy 做独立二维码解码。无交互桌面的 CI 环境可附加 `-SkipLayout` 跳过 WPF 窗口检查（`.github/workflows/tests.yml` 即如此调用）。第二条命令显示当前电脑的预检结果，使用自动识别和默认 DNS。遇到未拨号等情况会输出中文提示，不进行拨号或联网测速。
+第一条命令逐组启动新进程，检查语法、配置保护、PPPoE、无线电、路由、DHCP、可选服务、共享授权、恢复、二维码和窗口。网络查询只读，故障和服务变更使用模拟对象。附加 `-DecodeQr` 可用已安装的 Python、OpenCV 和 NumPy 做独立二维码解码。无交互桌面的 CI 环境可附加 `-SkipLayout` 跳过 WPF 窗口检查（`.github/workflows/tests.yml` 即如此调用）。第二条命令显示当前电脑的预检结果，使用自动识别和默认 DNS。WinNAT 检查只读，不会触发自动恢复。遇到未拨号等情况会输出中文提示，不进行拨号或联网测速。
 
 ## 明确选择后才运行的无线硬件测试
 
@@ -33,23 +33,40 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\Test-WfdHar
 | 开启等待恢复选项，断开拨号并在两分钟内重新拨通同名宽带 | 先停止共享，宽带出口重新核对后恢复。超时应退出 |
 | 正常停止，连续启停三次 | 无本次 NAT、临时规则或活动热点残留，暂停的系统共享恢复，原有转发设置保持 |
 
+## v1.0.1 恢复验收
+
+以下是待验证场景。模拟测试只验证分支行为。异常关闭和重启场景应在可恢复的专用测试机上验证，避免影响日常使用的共享、虚拟机或容器。分别记录启动前、停止后及再次启动时的 NAT、规则和服务状态。
+
+| 场景 | 预期结果 |
+|---|---|
+| v1.0.1 正常启动，随后点「关闭热点」 | 每次使用新的 NAT 名称，正常停止立即回收本次 NAT 和临时防火墙规则 |
+| 另一 Windows 账户尝试在同一台机器启动新版热点 | 不允许第二个热点并行运行，也不会把仍在使用的资源当成残留 |
+| 模拟运行中断，再点「检查网络」 | 只读提示，不修改已有网络配置 |
+| 异常关机或重启，保留有效归属记录及匹配资源 | 重新拨号并点击「开启热点」，同意管理员权限后再次核对归属。只能回收记录匹配的 NAT 与临时防火墙规则 |
+| 已有 v1.0.0 固定名 `DSHHotspot`、其他软件 NAT、记录缺失或资源身份变化 | 不接管或删除无法核实的资源，遇到 NAT 冲突时提示检查 |
+| 同一次开机内异常退出 | 单独核验系统共享、网卡地址及转发状态，不能仅凭 NAT 恢复成功判断网络已完全恢复 |
+
 ## 代码与故障定位
 
 - `win/Hotspot.ps1` 和 `Hotspot.xaml` 负责窗口，`Common.ps1` 管理用户配置、会话和启动参数。关闭窗口不会停止后台热点。管理员授权须为同一 Windows 账户。
 - `win/Activate-Hotspot.ps1` 负责阶段切换、回收和两分钟重连窗口。`Wireless.ps1` 和 `WifiRadio.cs` 检查无线开关和发布状态。只匹配本次时间段、同名热点的 WLAN 事件 8007。启动失败和清理失败分别保留。
 - `win/Upstream.ps1` 和 `RasBroadband.cs` 识别 PPPoE 与默认路由。`NetworkState.ps1` 管理系统共享、网关、WinNAT、转发和防火墙。单次授权匹配会话与请求编号，超时、取消或出口变化需重试。不要移除确认后的复查。
+- `win/Recovery.ps1` 和 `win/RecoveryRules.ps1` 负责核对上次会话及其临时资源。恢复记录由管理员进程写入 64 位注册表视图 `HKLM\SOFTWARE\PPPoE-Hotspot\Recovery` 的 `Pending` 值。不要手动编辑、复制或上传该值。程序不安装常驻清理服务。
 - `win/DhcpSrv.cs` 分配 IPv4 地址，`NetAux.cs` 提供可选 DNS 与 HTTP 代理，`WifiQr.cs` 在本机生成二维码。
 - 本地状态目录为 `%LOCALAPPDATA%\PPPoE-Hotspot`。`events.log` 记录时间、阶段和故障码，`state.json` 含最后一次状态和详细提示，可能涉及本机信息。反馈前只提取必要内容并遮挡隐私。
 
 ## 异常后的处理
 
-先重新打开窗口并正常关闭热点。若显示恢复失败，记录具体恢复项。核对 `SharedAccess` 原状态、名为 `DSHHotspot` 的 NAT、对应会话的 `DSH-` 防火墙规则、热点网卡和拨号接口的 IPv4 转发。只读核对示例见下方，部分系统需要管理员权限。
+若后台热点仍在运行，先在原账户的窗口中正常关闭。若显示恢复失败，记录具体恢复项。v1.0.1 使用 `DSHHotspot-<32 位随机标识>`，v1.0.0 使用固定名 `DSHHotspot`。从旧版升级前先正常停止旧热点。新目录或新账户不会隔离系统级 NAT。
+
+若上次异常退出，重新拨通宽带后点「开启热点」并同意管理员授权。程序只尝试回收能核实归属的 NAT 和临时防火墙规则。仍有冲突时请先阅读 [WinNAT 排查](docs/performance.md#winnat)。以下命令只读，部分系统需要管理员权限。
 
 ```powershell
 Get-Service -Name SharedAccess
-Get-NetNat | Where-Object Name -eq 'DSHHotspot'
+Get-NetNat | Select-Object Name, InternalIPInterfaceAddressPrefix, Active
 Get-NetFirewallRule -DisplayName 'DSH-*' | Select-Object DisplayName, Enabled
 Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceAlias, Forwarding
+Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias, IPAddress, PrefixLength
 ```
 
 暂停过的系统共享应恢复到原状态。确认为本次暂停且仍未恢复时，可在 Windows 服务管理器中启动 Internet Connection Sharing。仅凭相同名称无法证明规则或 NAT 属于本次运行。无法确认时先保留现场，请管理员核对。不要整体清空防火墙、删除其他 NAT 或执行网络重置。旧版全局放行规则经严格匹配后会被禁用，正常停止不会自动重开。强行结束进程、断电和网卡移除可能跳过清理。

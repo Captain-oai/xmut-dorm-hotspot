@@ -1,4 +1,4 @@
-# PPPoE Hotspot (Windows)
+# PPPoE Hotspot (Windows) · v1.0.1
 
 Share an existing Windows PPPoE connection with phones and tablets over Wi‑Fi.
 
@@ -31,7 +31,8 @@ This is a personal open-source project and is not affiliated with Xiamen Univers
 - A Wi‑Fi adapter and driver that support Wi‑Fi Direct, with the Wi‑Fi radio switched on.
 - An active Windows PPPoE connection (RAS). Multiple PPPoE connections are supported by filling in the connection name.
 - WinNAT and Windows Firewall components available.
-- No pre-existing WinNAT (for example from Docker Desktop, Hyper-V or WSL) and no VPN/TUN holding a preferred default route.
+- Only one v1.0.1 hotspot can run on a PC at a time, even across Windows accounts. Another application's WinNAT configuration will block startup. Check the entries with `Get-NetNat`.
+- PPPoE must remain the preferred route. A VPN or tunnel taking priority can prevent sharing.
 - IPv4 only; the hotspot subnet is `192.168.137.0/24`.
 
 Campus authentication is not handled by this tool. It works with any Windows PPPoE uplink regardless of school, as long as the prerequisites above are met; 802.1X-only, router-dialed or vendor-client-bound networks are not directly supported.
@@ -44,7 +45,17 @@ Campus authentication is not handled by this tool. It works with any Windows PPP
 
 To stop sharing, open `Hotspot.cmd` again and click **关闭热点** (Stop hotspot). Closing the window does not stop the hotspot.
 
-See the Chinese README and [docs/](docs/) for detailed guides and troubleshooting.
+## WinNAT conflicts and recovery
+
+**Before upgrading from v1.0.0**, stop the hotspot in the old window. Extracting a fresh copy leaves system network settings in place. **检查网络** (Check network) inspects WinNAT without changing it.
+
+- After a crash or reboot, reconnect PPPoE, click **开启热点** (Start hotspot) and approve the UAC prompt. The app checks its previous session record and attempts to remove only the NAT and temporary firewall rules it can verify. It installs no background service.
+- An entry named exactly `DSHHotspot` uses the fixed name from v1.0.0. There is no matching v1.0.1 recovery record for that name. The app leaves it intact. Check with the owner before changing any shared network settings.
+- Other applications' NAT entries and entries with missing or mismatched ownership details are preserved. Avoid clearing all NAT entries. See the [WinNAT troubleshooting steps in Chinese](docs/performance.md#winnat).
+
+Each v1.0.1 session uses a unique NAT name. The elevated process stores a recovery record under `HKEY_LOCAL_MACHINE`. Normal shutdown attempts to restore changes immediately. After an interruption, check Internet Connection Sharing, adapter addresses and IPv4 forwarding separately.
+
+See the [Chinese README](README.md), [iOS guide](docs/client-ios.md) and [Android guide](docs/client-android.md) for connection details.
 
 ## Tests
 

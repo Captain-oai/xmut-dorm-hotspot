@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Run in a fresh PowerShell process. No DHCP worker, sockets or admin privileges.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\win\DhcpSrv.cs')
@@ -183,5 +183,5 @@ finally {
         try { [System.IO.Directory]::Delete($folder, $false); break }
         catch [System.IO.IOException] { Start-Sleep -Milliseconds 100 }
     }
-    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $folder) { Write-Warning 'Temporary test directory retained, no recursive cleanup.' }
 }

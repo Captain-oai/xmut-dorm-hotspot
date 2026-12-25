@@ -65,6 +65,7 @@ try {
         $ui.Status.Text = switch ($Phase) {
             'Checking' { '检查中' }
             'Available' { $ui.Badge.Background = '#C2F3E1'; '宽带就绪' }
+            'Recheck' { $ui.Badge.Background = '#FFE8B8'; '宽带已拨通' }
             'Opening' { $ui.Toggle.Content = '正在启动…'; '授权中' }
             'Starting' { $ui.Toggle.Content = '取消启动'; '启动中' }
             'IcsConsent' { $ui.Toggle.Content = '取消启动'; $ui.Badge.Background = '#FFE8B8'; '等待确认' }
@@ -85,19 +86,34 @@ try {
             $task = {
                 param($folder, $alias, $resolver)
                 $ErrorActionPreference = 'Stop'
+                $recovery = ''
                 try {
                     . (Join-Path $folder 'Common.ps1')
-                    . (Join-Path $folder 'Upstream.ps1')
                     . (Join-Path $folder 'Wireless.ps1')
+                    . (Join-Path $folder 'NetworkState.ps1')
+                    . (Join-Path $folder 'RecoveryRules.ps1')
+                    . (Join-Path $folder 'Recovery.ps1')
+                    # Preview only. The elevated host rechecks ownership before restoring anything.
+                    $recovery = [string](Get-HotspotRecoveryHint)
+                    . (Join-Path $folder 'Upstream.ps1')
                     Assert-HotspotRadio
                     $link = Get-HotspotUplink $alias
+                    if (!$link.Ppp -or !$link.Address) { throw '请先完成校园认证并拨通宽带，再点击“检查网络”。' }
                     $null = @(Get-HotspotResolvers $link $resolver)
-                    [pscustomobject]@{Phase='Available'; Message="「$($link.Name)」已拨通，路由和 DNS 配置检查通过。可以开启热点。"}
-                } catch { [pscustomobject]@{Phase='Error'; Message=$_.Exception.Message} }
+                    if ($recovery) {
+                        [pscustomobject]@{Phase='Recheck'; Message="「$($link.Name)」已拨通。$recovery"}
+                    } else {
+                        [pscustomobject]@{Phase='Available'; Message="「$($link.Name)」已拨通，路由和 DNS 配置检查通过。可以开启热点。"}
+                    }
+                } catch {
+                    $message = $_.Exception.Message
+                    if ($recovery) { $message += [Environment]::NewLine + $recovery }
+                    [pscustomobject]@{Phase='Error'; Message=$message}
+                }
             }
             $null = $runner.AddScript($task.ToString()).AddArgument($script:BinDir).AddArgument($ui.Uplink.Text.Trim()).AddArgument($ui.Dns.Text.Trim())
             $script:probe = @{Runner=$runner; Handle=$runner.BeginInvoke(); Key=$script:lastStateKey; Alias=$ui.Uplink.Text; Dns=$ui.Dns.Text}
-            Show-Phase Checking '正在检查 Wi-Fi 开关、拨号、IPv4 路由和 DNS 配置…'
+            Show-Phase Checking '正在检查上次共享、Wi-Fi、拨号、路由和 DNS…'
         } catch {
             $runner.Dispose()
             $script:probe = $null
@@ -170,6 +186,10 @@ try {
             $script:sessionSeen = $state.Session
         }
         if ($active -and $script:stopPending -eq $state.Session) { Show-Phase Stopping '正在停止热点并恢复网络…'; return }
+        if ($state.Phase -eq 'Error' -and $state.Message -eq '上次运行意外退出，请先检查网络状态和日志。') {
+            Show-Phase Stopped '上次热点意外退出。可先点“检查网络”。再次开启时，程序会核对并尝试恢复上次的共享设置。'
+            return
+        }
         if ($state.Phase -eq 'Error' -and $state.Time -and ([DateTimeOffset]$state.Time).UtcDateTime -lt $script:openedAt) {
             $note = $state.Message
             if ($note -match '^部分设置未能恢复，请检查网络。\s*Wi-Fi Direct\s*$' -and !$state.Step) {
@@ -257,7 +277,7 @@ try {
     $ui.Help.Add_Click({
         $helpText = @(
             '1. 插好网线，完成校园认证和宽带拨号。打开电脑 Wi-Fi 开关，无需连接其他无线网络。'
-            '2. 点击“开启热点”，用当前 Windows 账户允许管理员权限。'
+            '2. 点击“开启热点”，用当前 Windows 账户允许管理员权限。若上次意外退出，程序会先核对共享设置，确认归属后尝试恢复。'
             '3. 如提示系统共享占用端口，确认没有其他设备依赖它，点“仅本次允许暂停系统共享（推荐）”。看到“已开启”后，点击“显示入网二维码”或手动输入密码。'
             '4. iPhone、iPad 和安卓设备使用自动获取 IP 和 DNS；没启用 HTTP 代理时，手机的代理选“关闭”或“无”。无需安装证书或关闭私人 DNS。'
             '5. 若在高级设置启用了 HTTP 代理（抗检测用，让手机的 HTTP(S) 请求经电脑发出）：iPhone 设置→无线局域网→该热点的 ⓘ→配置代理→手动，服务器 192.168.137.1、端口 8080；Android 设置→WLAN→点该热点（或长按→修改网络）→高级选项→代理→手动，主机名 192.168.137.1、端口 8080。二维码不含代理信息。'
@@ -283,12 +303,12 @@ try {
             }
             $settings = Get-Editor
             Assert-HotspotSettings $settings
-            Assert-HotspotRadio
+            # The host checks the radio after recovery, even if Wi-Fi is now off.
             $state = Get-HotspotSession
             if ($state -and $state.Phase -notin @('Stopped','Error')) { Update-Panel; return }
             Save-HotspotSettings $settings
             $ui.Advanced.IsExpanded = $false
-            Show-Phase Opening '请在 Windows 提示中允许管理员权限。'
+            Show-Phase Opening '请用当前账户允许管理员权限。若上次意外退出，程序会先核对并尝试恢复共享设置。'
             Start-HotspotHost -UiConsent
             $script:pending = @{Old=$state.Session; Until=[DateTime]::UtcNow.AddSeconds(25)}
         } catch {
@@ -313,9 +333,10 @@ try {
         $ui.Reveal.IsChecked = $false
         Show-Phase Error (Get-HotspotWirelessFailure '0x80342002' '')
         if ($ui.WifiSettings.Visibility -ne 'Visible') { throw '无线设置入口显示失败' }
-        foreach ($step in 'Checking','Available','Opening','Starting','IcsConsent','Running','Waiting','Stopping','Error','Stopped') {
+        foreach ($step in 'Checking','Available','Recheck','Opening','Starting','IcsConsent','Running','Waiting','Stopping','Error','Stopped') {
             Show-Phase $step ''
-            if ($ui.Check.IsEnabled -ne ($step -in @('Available','Error','Stopped'))) { throw '网络检查按钮状态错误' }
+            if ($ui.Check.IsEnabled -ne ($step -in @('Available','Recheck','Error','Stopped'))) { throw '网络检查按钮状态错误' }
+            if ($step -eq 'Recheck' -and (!$ui.Toggle.IsEnabled -or $script:busy)) { throw '复核提示阻止了启动授权' }
             if (($ui.AllowOnce.Visibility -eq 'Visible') -ne ($step -eq 'IcsConsent')) { throw '共享确认按钮状态错误' }
             if ($step -eq 'IcsConsent' -and (!$script:busy -or !$ui.Toggle.IsEnabled -or $ui.Toggle.Content -ne '取消启动')) { throw '无法取消本次共享' }
         }

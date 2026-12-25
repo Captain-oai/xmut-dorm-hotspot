@@ -6,6 +6,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Upstream.ps1')
 . (Join-Path $PSScriptRoot 'NetworkState.ps1')
 . (Join-Path $PSScriptRoot 'Wireless.ps1')
+. (Join-Path $PSScriptRoot 'RecoveryRules.ps1')
+. (Join-Path $PSScriptRoot 'Recovery.ps1')
 
 function Set-HostStatus([string]$Phase, [string]$Message) {
     $previous = $script:LastStatus
@@ -142,8 +144,9 @@ function Invoke-SharingSession($Link, $Options) {
             if ($now -ge $nextNetworkCheck) {
                 $address = @(Get-NetIPAddress -InterfaceIndex $card.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
                     Where-Object { $_.IPAddress -eq $gateway -and $_.PrefixLength -eq 24 -and $_.AddressState -eq 'Preferred' })
-                $nat = Get-NetNat -Name 'DSHHotspot' -ErrorAction SilentlyContinue
-                if (!$address.Count -or !$nat.Active -or $nat.InternalIPInterfaceAddressPrefix -ne '192.168.137.0/24') {
+                $nat = Get-NetNat -Name $network.NatName -ErrorAction SilentlyContinue
+                if (!$address.Count -or !$nat.Active -or $nat.InternalIPInterfaceAddressPrefix -ne '192.168.137.0/24' -or
+                    ($network.NatInstance -and [string]$nat.InstanceID -cne $network.NatInstance)) {
                     throw '热点网关地址或 NAT 已变化，已停止共享。请检查是否有其他共享软件运行。'
                 }
                 $nextNetworkCheck = $now.AddSeconds(15)
@@ -199,6 +202,7 @@ if (!(New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Secur
 if ($OwnerSid -and $OwnerSid -ne $script:AppSid) { throw '请用当前 Windows 账户授权，不能切换为其他账户。' }
 $mutex = [Threading.Mutex]::new($false, $script:AppMutex)
 $held = $false
+$machineLock = $null
 try {
     try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
     if (!$held) { return }
@@ -207,9 +211,13 @@ try {
     $script:FailureCode = ''
     $script:Deadline = [DateTime]::MaxValue
     if ($HoldSeconds) { $script:Deadline = [DateTime]::UtcNow.AddSeconds($HoldSeconds) }
-    Set-HostStatus 'Starting' '正在检查拨号连接和默认路由…'
+    Set-HostStatus 'Starting' '正在检查热点配置…'
     if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 Hotspot.cmd 设置热点。' }
     $settings = Get-HotspotSettings
+    $script:Step = 'Recovery'
+    $machineLock = Enter-HotspotMachineLock
+    Set-HostStatus 'Starting' '正在核对上次热点记录和 WinNAT 配置…'
+    Invoke-HotspotRecovery
     $script:Step = 'Radio'
     Assert-HotspotRadio
     $script:Step = 'Route'
@@ -243,6 +251,9 @@ try {
     if ($held) { Set-HostStatus 'Error' $_.Exception.Message }
     throw
 } finally {
+    if ($machineLock) {
+        try { $machineLock.ReleaseMutex() } finally { $machineLock.Dispose() }
+    }
     if ($held) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }

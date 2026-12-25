@@ -1,4 +1,4 @@
-# Run every suite in a fresh Windows PowerShell process. Never run the privileged host.
+﻿# Run every suite in a fresh Windows PowerShell process. Never run the privileged host.
 #Requires -Version 5.1
 param([switch]$DecodeQr, [switch]$SkipLayout)
 $ErrorActionPreference = 'Stop'
@@ -12,7 +12,7 @@ foreach ($path in @((Join-Path $base 'win'), $PSScriptRoot)) {
         if ($errors.Count) { throw ($file.Name + ': ' + $errors[0].Message) }
     }
 }
-foreach ($name in 'Settings','RasBroadband','Upstream','WifiRadio','Wireless','Dhcp','NetAux','NetworkState','Session','WifiQr') {
+foreach ($name in 'Settings','RasBroadband','Upstream','WifiRadio','Wireless','Dhcp','NetAux','NetworkState','Recovery','RecoveryRules','Session','WifiQr') {
     $extra = @()
     if ($name -eq 'WifiQr' -and !$DecodeQr) { $extra = @('-SkipDecode') }
     & $shell -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Test-$name.ps1") @extra
