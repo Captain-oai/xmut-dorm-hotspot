@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([string]$OwnerSid, [ValidateRange(0,86400)][int]$HoldSeconds = 0, [switch]$UiConsent)
+param([string]$OwnerSid, [ValidateRange(0,86400)][int]$HoldSeconds = 0, [switch]$UiConsent, [switch]$RecoverOnly)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -163,8 +163,8 @@ function Invoke-SharingSession($Link, $Options) {
         # Capture the initiating failure before any cleanup can throw.
         $baseError = $_.Exception.GetBaseException()
         $primary = $baseError.Message
-        if ($script:Step -eq 'Network' -and $network -and $network.FailedOperation -eq 'WinNAT') {
-            $script:Step = 'WinNAT'
+        if ($script:Step -eq 'Network' -and $network -and $network.FailedOperation -in @('WinNAT','SharedAccess')) {
+            $script:Step = $network.FailedOperation
             $script:FailureCode = $network.FailureCode
         } elseif ($script:Step -eq 'WiFiDirect') {
             $code = Get-HotspotWlanFailureCode $since $Options.Ssid
@@ -215,12 +215,21 @@ try {
     $script:Deadline = [DateTime]::MaxValue
     if ($HoldSeconds) { $script:Deadline = [DateTime]::UtcNow.AddSeconds($HoldSeconds) }
     Set-HostStatus 'Starting' '正在检查热点配置…'
-    if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 Hotspot.cmd 设置热点。' }
-    $settings = Get-HotspotSettings
+    if (!$RecoverOnly) {
+        if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 Hotspot.cmd 设置热点。' }
+        $settings = Get-HotspotSettings
+    }
     $script:Step = 'Recovery'
     $machineLock = Enter-HotspotMachineLock
     Set-HostStatus 'Starting' '正在核对上次热点记录和 WinNAT 配置…'
     Invoke-HotspotRecovery
+    # Maintenance can finish before the user dials PPPoE. Use the same lock,
+    # journal and verification as normal startup, without starting the radio.
+    if ($RecoverOnly) {
+        $script:Step = 'Idle'
+        Set-HostStatus 'Stopped' '已完成上次热点的共享配置检查和清理。拨通宽带后即可开启热点。'
+        return
+    }
     $script:Step = 'Radio'
     Assert-HotspotRadio
     $script:Step = 'Route'

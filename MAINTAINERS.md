@@ -17,7 +17,7 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\win\Hotspot.ps1 -
 powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\Test-WfdHardware.ps1 -Run
 ```
 
-仅在允许发射无线热点的环境中运行。先关闭其他热点与投屏，打开电脑 Wi-Fi 开关。此测试短暂广播随机名称和密码的测试热点，检查唯一虚拟网卡上线、停止后消失。脚本不修改现有配置，不调用服务控制、路由、NAT 或防火墙写操作。Windows 自身可能联动系统共享。此测试只能证明 Wi-Fi Direct 能启停。
+仅在允许发射无线热点的环境中运行。先关闭其他热点与投屏，打开电脑 Wi-Fi 开关。此测试短暂广播随机名称和密码的测试热点，检查唯一虚拟网卡上线、停止后消失。若网卡提供 NET_LUID，还会核对在线与离线时的绑定。脚本不修改现有配置，不调用服务控制、路由、NAT 或防火墙写操作。Windows 自身可能联动系统共享。此测试不覆盖手机获取地址和访问外网。
 
 ## 端到端验收表
 
@@ -34,6 +34,14 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\Test-WfdHar
 | 正常停止，连续启停三次 | 无本次 NAT、临时规则或活动热点残留，暂停的系统共享恢复，原有转发设置保持 |
 
 ## v1.0.1 恢复验收
+
+需要在拨号前单独恢复上次的 NAT 和临时规则时，在当前用户的管理员 Windows PowerShell 中，从项目根目录运行以下命令。它与正常启动使用相同的互斥锁、归属检查和清理逻辑。它会更改已核实的旧配置，不会发射热点或暂停系统共享。只读检查请用「检查网络」。
+
+```powershell
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\win\Activate-Hotspot.ps1 -RecoverOnly
+```
+
+防火墙的 `InterfaceAlias` 可能只剩十进制 NET_LUID。新版把适配器的 NET_LUID 以字符串写入恢复记录，避免整数精度丢失。数字绑定必须同记录一致。对于没有编号的旧记录，使用 [ConvertInterfaceLuidToAlias](https://learn.microsoft.com/windows/win32/api/netioapi/nf-netioapi-convertinterfaceluidtoalias) 反查并逐字核对名称。若 Windows 返回矛盾的名称，或旧记录无法反查，保留配置。不要把 ifIndex、厂商名或某台电脑的数值当成归属证据。
 
 以下是待验证场景。模拟测试只验证分支行为。异常关闭和重启场景应在可恢复的专用测试机上验证，避免影响日常使用的共享、虚拟机或容器。分别记录启动前、停止后及再次启动时的 NAT、规则和服务状态。
 
@@ -55,6 +63,12 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\Test-WfdHar
 - `win/DhcpSrv.cs` 分配 IPv4 地址，`NetAux.cs` 提供可选 DNS 与 HTTP 代理，`WifiQr.cs` 在本机生成二维码。
 - 本地状态目录为 `%LOCALAPPDATA%\PPPoE-Hotspot`。`events.log` 记录时间、阶段和故障码，`state.json` 含最后一次状态和详细提示，可能涉及本机信息。反馈前只提取必要内容并遮挡隐私。
 
+## 系统共享兼容性验收
+
+使用 `Win32_Service.StopService` 请求正常停止，返回 0 表示请求已受理。SharedAccess 自动重启后可能已经释放热点所需的 UDP 端口。应等待过渡状态结束并连续确认两次空闲。上次暂停请求已获授权且 Windows 重新占用端口时，再核对网卡、宽带、服务进程及端口，最多补发一次请求。遇到其他程序占用、依赖或权限错误时退出。服务本来在运行且本次已成功请求暂停时，退出要检查它是否已恢复。
+
+测试覆盖不同服务时序、端口延迟释放、其他进程接管和依赖冲突。实机请在没有其他设备依赖 Windows 共享时测试正常启停，检查 DHCP 端口绑定、网关、临时规则清理和服务最终状态。
+
 ## WinNAT 兼容性验收
 
 - 测试时使用短名称，避免部分 Windows 设备创建长名称时触发 `New-NetNat` 错误 122。恢复记录和防火墙规则保留完整的 32 位十六进制会话标识。短名称只用于与记录比对，不能单凭前缀决定归属。
@@ -64,7 +78,7 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\Test-WfdHar
 
 ## 异常后的处理
 
-若后台热点仍在运行，先在原账户的窗口中正常关闭。若显示恢复失败，记录具体恢复项。v1.0.1 修订版使用 `HS` 加 8 个 Base32 字符组成的 10 位名称。早期测试包使用 `DSHHotspot-<32 位随机标识>`，仍可依有效记录核验。v1.0.0 使用固定名 `DSHHotspot`。从旧版升级前先正常停止旧热点。新目录或新账户不会隔离系统级 NAT。
+若后台热点仍在运行，先在原账户的窗口中正常关闭。若显示恢复失败，记录具体恢复项。v1.0.1 使用 `HS` 加 8 个 Base32 字符组成的 10 位名称。早期测试包使用 `DSHHotspot-<32 位随机标识>`，仍可依有效记录核验。v1.0.0 使用固定名 `DSHHotspot`。从旧版升级前先正常停止旧热点。新目录或新账户不会隔离系统级 NAT。
 
 若上次异常退出，重新拨通宽带后点「开启热点」并同意管理员授权。程序只尝试回收能核实归属的 NAT 和临时防火墙规则。仍有冲突时请先阅读 [WinNAT 排查](docs/performance.md#winnat)。以下命令只读，部分系统需要管理员权限。
 

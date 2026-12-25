@@ -29,7 +29,7 @@ function New-HotspotNetworkState {
         FailedOperation = ''; FailureCode = ''
         Program = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
         Started = $false; Restored = $true; RestoreErrors = @()
-        HotspotGuid = $null; HotspotAlias = $null
+        HotspotGuid = $null; HotspotAlias = $null; NetLuid = ''
         IcsPaused = $false; AddressAdded = $false; RestoreDhcp = $false
         NatCreated = $false; NatInstance = $null; ForwardingChanges = @{}; Rules = @()
     }
@@ -149,6 +149,109 @@ function Get-HotspotIcsOwner {
     return $ics.ProcessId
 }
 
+# Request a normal SCM stop only after consent and fresh ownership checks.
+# SharedAccess can be started again by Windows before a synchronous Stop-Service
+# observes Stopped. What the hotspot actually needs is a stable free UDP port.
+function Wait-HotspotIcsRelease($State, [int[]]$Ports) {
+    $free = 0
+    $busySamples = 0
+    $deadline = [DateTime]::UtcNow.AddSeconds(9)
+    for ($i = 0; $i -lt 30 -and [DateTime]::UtcNow -lt $deadline; $i++) {
+        Start-Sleep -Milliseconds 300
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='SharedAccess'" -ErrorAction Stop
+        if (!$svc) { throw '无法读取系统共享服务状态，已停止启动。' }
+        if ($svc.State -in @('Start Pending','Stop Pending','StartPending','StopPending')) {
+            $free = 0
+            $busySamples = 0
+            continue
+        }
+        $busy = @(Get-HotspotBusyUdp $State $Ports)
+        if (!$busy.Count) {
+            $busySamples = 0
+            $free++
+            if ($free -ge 2) { return 0 }
+            continue
+        }
+        $free = 0
+        # Endpoints can linger briefly after their process stops. Never act
+        # on any new owner until the service itself is running and owns them.
+        if ($svc.State -eq 'Stopped') { $busySamples = 0; continue }
+        if ($svc.State -ne 'Running' -or !$svc.ProcessId -or
+            @($busy | Where-Object { $_.OwningProcess -ne $svc.ProcessId }).Count) {
+            throw '其他程序正在占用热点端口，未停止该程序。请检查 DHCP 或 DNS 服务。'
+        }
+        $busySamples++
+        if ($busySamples -ge 4) { return $svc.ProcessId }
+    }
+    throw '系统共享仍占用热点端口或正在切换状态。请关闭 Windows 移动热点，稍后重试。'
+}
+
+function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$ExpectedOwner, [string]$UpstreamAlias) {
+    $State.FailedOperation = 'SharedAccess'
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        # Repeat all checks after a prompt or service restart. No force, no
+        # change to the service startup mode, and no stop of its dependents.
+        Assert-HotspotAvailable $State
+        if (!(Test-HotspotAdapter $State -RequireUp)) { throw '热点网卡已变化，请重新启动热点。' }
+        $current = Get-NetIPInterface -InterfaceIndex $State.UpstreamIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
+        if (!$current -or $current.InterfaceAlias -ne $UpstreamAlias -or $current.ConnectionState -ne 'Connected') {
+            throw '宽带连接已变化，请重新启动热点。'
+        }
+        $owner = Get-HotspotIcsOwner $State $Ports $CheckProxy
+        if (!$owner) { break }
+        if ($owner -ne $ExpectedOwner) { throw '系统共享服务已重新启动，请重新确认。' }
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='SharedAccess'" -ErrorAction Stop
+        if (!$svc -or $svc.State -ne 'Running' -or $svc.ProcessId -ne $owner -or
+            ($svc.Name -and $svc.Name -ne 'SharedAccess')) { throw '系统共享服务已重新启动，请重新确认。' }
+        if ($svc.AcceptStop -eq $false) { throw 'Windows 暂不允许停止系统共享服务，请等待系统完成网络切换。' }
+        try {
+            $reply = Invoke-CimMethod -InputObject $svc -MethodName StopService -ErrorAction Stop
+        } catch {
+            throw ('Windows 未能处理暂停共享请求。请检查服务权限和依赖关系。' + $_.Exception.GetBaseException().Message)
+        }
+        if ($null -eq $reply.ReturnValue) { throw 'Windows 未返回系统共享服务的处理结果，请重试。' }
+        $rc = [int]$reply.ReturnValue
+        if ($rc -eq 0) {
+            # Record this immediately, including when the subsequent wait fails.
+            $State.IcsPaused = $true
+        } elseif ($rc -ne 6) {
+            $State.FailureCode = '0x{0:X8}' -f $rc
+            switch ($rc) {
+                2 { throw '没有暂停系统共享的权限（SharedAccess 2）。请用当前账户授予管理员权限。' }
+                3 { throw '其他服务依赖系统共享（SharedAccess 3）。未强制停止，请先检查 Windows 移动热点和虚拟网络。' }
+                5 { throw '系统共享正在切换状态（SharedAccess 5）。请稍后重试。' }
+                default { throw "Windows 未能暂停系统共享（SharedAccess $rc）。请检查移动热点和其他共享程序。" }
+            }
+        }
+        $again = Wait-HotspotIcsRelease $State $Ports
+        if (!$again) { break }
+        if ($attempt -or !$State.IcsPaused) {
+            throw 'Windows 系统共享反复占用热点端口。请关闭系统移动热点，检查是否有其他共享程序正在自动启动。'
+        }
+        # Only SharedAccess itself, after the accepted request, is eligible
+        # for one more attempt within the consented session.
+        $ExpectedOwner = $again
+    }
+    Assert-HotspotAvailable $State
+    $State.FailedOperation = ''
+}
+
+function Resume-HotspotIcs {
+    # Start only if our accepted request actually left the service stopped.
+    for ($i = 0; $i -lt 24; $i++) {
+        $status = (Get-Service -Name SharedAccess -ErrorAction Stop).Status
+        if ($status -eq 'Running') { return }
+        if ($status -eq 'Stopped') {
+            Start-Service -Name SharedAccess -ErrorAction Stop
+            if ((Get-Service -Name SharedAccess -ErrorAction Stop).Status -eq 'Running') { return }
+        } elseif ($status -notin @('StartPending','StopPending','Start Pending','Stop Pending')) {
+            throw '系统共享状态已变化，未调整该服务。'
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw '系统共享尚未恢复到运行状态，请检查 Windows 服务。'
+}
+
 function Test-HotspotAdapter {
     param($State, [switch]$RequireUp)
     $adapter = Get-NetAdapter -InterfaceIndex $State.HotspotIndex -IncludeHidden -ErrorAction Stop
@@ -184,7 +287,9 @@ function Add-HotspotRule {
     # Undo an invalid response immediately using the just-created object.
     try {
         $bound = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
-        if (($bound.InterfaceAlias -join ',') -ne $State.HotspotAlias) { throw "防火墙规则 $Service 未正确绑定到热点网卡。" }
+        if (!(Test-HotspotRuleBinding $bound $State.HotspotAlias $State.NetLuid)) {
+            throw "防火墙规则 $Service 未正确绑定到热点网卡。"
+        }
     } catch {
         Remove-NetFirewallRule -InputObject $rule -Confirm:$false -ErrorAction Stop | Out-Null
         throw
@@ -202,11 +307,14 @@ function Enable-HotspotNetwork {
     try {
         $adapter = Get-NetAdapter -InterfaceIndex $State.HotspotIndex -IncludeHidden -ErrorAction Stop
         if (-not $adapter.InterfaceGuid -or $adapter.Status -ne 'Up' -or
-            $adapter.InterfaceDescription -notlike '*Wi-Fi Direct Virtual Adapter*') {
+            !(Test-HotspotWfdAdapter $adapter)) {
             throw '热点网卡未就绪，未修改系统网络。'
         }
         $State.HotspotGuid = $adapter.InterfaceGuid
         $State.HotspotAlias = $adapter.Name
+        # Keep the 64-bit identifier intact. Providers that omit it can still
+        # use the original alias-only journal.
+        if ($adapter.NetLuid) { $State.NetLuid = [string]$adapter.NetLuid }
         $upstream = Get-NetIPInterface -InterfaceIndex $State.UpstreamIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
         $upstreamAlias = $upstream.InterfaceAlias
         Assert-HotspotAvailable $State
@@ -222,25 +330,7 @@ function Enable-HotspotNetwork {
         }
         $legacy = @(Get-HotspotLegacyRules)
         if ($icsOwner) {
-            # The prompt and the firewall checks can take time. Consent is
-            # scoped to this adapter, this owner and this one shared session.
-            Assert-HotspotAvailable $State
-            if (!(Test-HotspotAdapter $State -RequireUp)) { throw '热点网卡已变化，请重新启动热点。' }
-            $current = Get-NetIPInterface -InterfaceIndex $State.UpstreamIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
-            if (!$current -or $current.InterfaceAlias -ne $upstreamAlias -or $current.ConnectionState -ne 'Connected') {
-                throw '宽带连接已变化，请重新启动热点。'
-            }
-            $ownerNow = Get-HotspotIcsOwner $State $ports $EnableProxy.IsPresent
-            if ($ownerNow -and $ownerNow -ne $icsOwner) { throw '系统共享服务已重新启动，请重新确认。' }
-            $icsOwner = $ownerNow
-        }
-        if ($icsOwner) {
-            # Do not force-stop dependent services or change startup type.
-            Stop-Service -Name SharedAccess -ErrorAction Stop
-            $State.IcsPaused = $true
-            Start-Sleep -Milliseconds 800
-            if (Get-HotspotBusyUdp $State $ports) { throw '临时暂停系统共享后热点端口仍被占用。' }
-            Assert-HotspotAvailable $State
+            Suspend-HotspotIcs $State $ports $EnableProxy.IsPresent $icsOwner $upstreamAlias
         }
         if (-not (Test-HotspotAdapter $State -RequireUp)) { throw '热点网卡已变化，请重新启动热点。' }
         # One-way migration. Never re-open the old machine-wide exceptions.
@@ -325,7 +415,7 @@ function Restore-HotspotNetwork {
     if ($State.Rules.Count) {
         try {
             $created = @($State.Services | Where-Object { "DSH-$($State.Id)-$_" -cin $State.Rules })
-            Remove-HotspotRecoveryRules -Id $State.Id -Services $created -Alias $State.HotspotAlias -Program $State.Program
+            Remove-HotspotRecoveryRules -Id $State.Id -Services $created -Alias $State.HotspotAlias -Program $State.Program -NetLuid $State.NetLuid
             $State.Rules = @()
         } catch { $State.RestoreErrors += "防火墙 $($_.Exception.Message)" }
     }
@@ -380,9 +470,7 @@ function Restore-HotspotNetwork {
     }
     if ($State.IcsPaused) {
         try {
-            if ((Get-Service -Name SharedAccess -ErrorAction Stop).Status -ne 'Running') {
-                Start-Service -Name SharedAccess -ErrorAction Stop
-            }
+            Resume-HotspotIcs
             $State.IcsPaused = $false
         } catch { $State.RestoreErrors += "系统共享 $($_.Exception.Message)" }
     }

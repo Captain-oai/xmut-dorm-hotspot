@@ -8,24 +8,66 @@ function Assert-HotspotRecoveryFields {
         # Several filters expose arrays. A multi-value filter is not equivalent
         # to one that contains just the recorded alias, port or address.
         $values = @($Item.$field)
-        if ($values.Count -ne 1) { throw $Reason }
+        if ($values.Count -ne 1) { throw "$Reason ($field)" }
         $value = [string]$values[0]
         if ($field -eq 'Program') {
-            if (![string]::Equals($value, $Expected[$field], [StringComparison]::OrdinalIgnoreCase)) { throw $Reason }
+            if (![string]::Equals($value, $Expected[$field], [StringComparison]::OrdinalIgnoreCase)) { throw "$Reason ($field)" }
         } elseif ($field -eq 'RemoteAddress' -and $Expected[$field] -eq '192.168.137.0/24' -and
                   $value -ceq '192.168.137.0/255.255.255.0') {
             # Some NetSecurity versions return the equivalent dotted subnet mask.
             continue
         } elseif (![string]::Equals($value, $Expected[$field], [StringComparison]::Ordinal)) {
-            throw $Reason
+            throw "$Reason ($field)"
         }
     }
 }
 
+# NetSecurity can return the decimal NET_LUID instead of the friendly name
+# after the Wi-Fi Direct miniport goes offline. This is NOT an ifIndex.
+function Resolve-HotspotInterfaceAlias([uint64]$Luid) {
+    if (!('HotspotIpHelper' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class HotspotIpHelper {
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("iphlpapi.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+    private static extern uint ConvertInterfaceLuidToAlias(ref ulong luid, StringBuilder alias, UIntPtr length);
+
+    public static string GetAlias(ulong luid) {
+        var alias = new StringBuilder(257); // NDIS_IF_MAX_STRING_SIZE + 1
+        return ConvertInterfaceLuidToAlias(ref luid, alias, (UIntPtr)257) == 0 ? alias.ToString() : null;
+    }
+}
+'@
+    }
+    return [HotspotIpHelper]::GetAlias($Luid)
+}
+
+function Test-HotspotRuleBinding($Filter, [string]$Alias, [string]$NetLuid) {
+    if (@($Filter).Count -ne 1 -or @($Filter.InterfaceAlias).Count -ne 1) { return $false }
+    $actual = [string]@($Filter.InterfaceAlias)[0]
+    if ([string]::Equals($actual, $Alias, [StringComparison]::Ordinal)) { return $true }
+    [uint64]$number = 0
+    if ($actual -cnotmatch '\A[1-9][0-9]{0,19}\z' -or ![uint64]::TryParse($actual, [ref]$number) -or
+        ($NetLuid -and $actual -cne $NetLuid)) { return $false }
+
+    # Older journals contain only an alias. Never accept an unresolved number
+    # for them, nor a number that Windows now maps to a different adapter.
+    $resolved = Resolve-HotspotInterfaceAlias $number
+    if (!$resolved) { return ($actual -ceq $NetLuid) }
+    return [string]::Equals($resolved, $Alias, [StringComparison]::Ordinal)
+}
+
 function Get-HotspotRecoveryRules {
-    param([string]$Id, [string[]]$Services, [string]$Alias, [string]$Program)
+    param([string]$Id, [string[]]$Services, [string]$Alias, [string]$Program, [string]$NetLuid)
     if ($Id -cnotmatch '\A[0-9a-f]{32}\z') { throw '防火墙恢复记录中的会话编号无效。' }
     if (!$Services.Count) { return }
+    [uint64]$number = 0
+    if ($NetLuid -and ($NetLuid -cnotmatch '\A[1-9][0-9]{0,19}\z' -or ![uint64]::TryParse($NetLuid, [ref]$number))) {
+        throw '防火墙恢复记录中的网卡标识无效。'
+    }
     if ([string]::IsNullOrWhiteSpace($Alias) -or $Alias -in @('Any','*') -or $Alias -match '[\x00-\x1F]' -or
         $Program -cnotmatch '\A[A-Za-z]:\\[^:*?"<>|\x00-\x1F]+\z' -or
         ![string]::Equals([IO.Path]::GetFullPath($Program), $Program, [StringComparison]::OrdinalIgnoreCase)) {
@@ -49,14 +91,14 @@ function Get-HotspotRecoveryRules {
         $name = "DSH-$Id-$service"
         $found = @($candidates | Where-Object { $_.Name -eq $name })
         if (!$found.Count) { continue }
-        $reason = "防火墙规则 $name 已变化或无法确认归属，未自动移除。"
+        $reason = "上次热点的 $service 防火墙规则已变化或无法确认归属，已保留。"
         if ($found.Count -ne 1) { throw $reason }
         $rule = $found[0]
         Assert-HotspotRecoveryFields $rule @{
             Name=$name; DisplayName=$name; PolicyStoreSourceType='Local'; PolicyStoreSource='PersistentStore'
             Direction='Inbound'; Action='Allow'; Enabled='True'; Profile='Any'; EdgeTraversalPolicy='Block'
         } $reason
-        if ($rule.Description -or $rule.Group -or $rule.Owner -or $rule.Platform -or
+        if ($rule.Description -or $rule.Group -or $rule.Owner -or $rule.Platform -or $rule.PolicyAppId -or
             $rule.RemoteDynamicKeywordAddresses -or [string]$rule.LocalOnlyMapping -eq 'True' -or
             [string]$rule.LooseSourceMapping -eq 'True') { throw $reason }
 
@@ -75,7 +117,8 @@ function Get-HotspotRecoveryRules {
         if (($portFilter.IcmpType -and $portFilter.IcmpType -ne 'Any') -or
             ($portFilter.DynamicTarget -and $portFilter.DynamicTarget -ne 'Any')) { throw $reason }
         Assert-HotspotRecoveryFields (Get-NetFirewallAddressFilter @filter) $address $reason
-        Assert-HotspotRecoveryFields (Get-NetFirewallInterfaceFilter @filter) @{ InterfaceAlias=$Alias } $reason
+        $binding = Get-NetFirewallInterfaceFilter @filter
+        if (!(Test-HotspotRuleBinding $binding $Alias $NetLuid)) { throw "$reason 请核对网卡绑定。" }
         Assert-HotspotRecoveryFields (Get-NetFirewallInterfaceTypeFilter @filter) @{ InterfaceType='Any' } $reason
         $app = Get-NetFirewallApplicationFilter @filter
         Assert-HotspotRecoveryFields $app @{ Program=$Program } $reason
@@ -95,10 +138,10 @@ function Get-HotspotRecoveryRules {
 }
 
 function Remove-HotspotRecoveryRules {
-    param([string]$Id, [string[]]$Services, [string]$Alias, [string]$Program)
+    param([string]$Id, [string[]]$Services, [string]$Alias, [string]$Program, [string]$NetLuid)
     # Freshly validate the full set before the first removal. The InputObject
     # parameter set targets the retrieved local CIM object, without wildcard lookup.
-    $rules = @(Get-HotspotRecoveryRules -Id $Id -Services $Services -Alias $Alias -Program $Program)
+    $rules = @(Get-HotspotRecoveryRules -Id $Id -Services $Services -Alias $Alias -Program $Program -NetLuid $NetLuid)
     foreach ($rule in $rules) {
         Remove-NetFirewallRule -InputObject $rule -Confirm:$false -ErrorAction Stop | Out-Null
     }

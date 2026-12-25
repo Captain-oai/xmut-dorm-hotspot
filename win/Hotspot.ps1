@@ -192,6 +192,12 @@ try {
         }
         if ($state.Phase -eq 'Error' -and $state.Time -and ([DateTimeOffset]$state.Time).UtcDateTime -lt $script:openedAt) {
             $note = $state.Message
+            if ($state.Step -eq 'Recovery' -and $note -match '^防火墙规则 DSH-[0-9a-f]{32}-(DHCP|DNS|Proxy) 已变化或无法确认归属') {
+                $note = '上次未能核对热点网卡。请点“检查网络”重新核对，确认后点“开启热点”即可尝试恢复。'
+            }
+            if ($state.Step -eq 'Network' -and $note -match 'SharedAccess' -and $note -match '停止失败|failed to stop') {
+                $note = '上次暂停 Windows 系统共享时未能确认端口释放。请先关闭系统移动热点，再点击“开启热点”重新检查。'
+            }
             if ($state.Step -eq 'Network' -and !$state.Code -and $note -match '^(传递给方法的一个或多个参数值无效。?|One or more parameter values passed to the method were invalid\.?)$') {
                 $note = '上次配置网络时发生参数错误。当前版本已缩短 WinNAT 名称，请点“检查网络”后重新开启。'
             }

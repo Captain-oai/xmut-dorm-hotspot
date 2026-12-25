@@ -21,9 +21,20 @@ function Assert-HotspotRadio {
     }
 }
 
+function Test-HotspotWfdAdapter($Adapter) {
+    if (!$Adapter -or $Adapter.HardwareInterface -eq $true) { return $false }
+    # The virtual miniport component is stable across translated descriptions.
+    # Match the complete component, not a substring of another device's ID.
+    $wfd = '\A(?:\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\\)?vwifimp_wfd'
+    if ([string]$Adapter.ComponentID -match ($wfd + '\z') -or
+        [string]$Adapter.PnPDeviceID -match ($wfd + '\\[^\\\r\n]+\z')) { return $true }
+    # Some drivers expose only the original English description.
+    return ([string]$Adapter.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*')
+}
+
 function Get-ActiveWfd {
     Get-NetAdapter -IncludeHidden -ErrorAction Stop |
-        Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' -and $_.Status -eq 'Up' }
+        Where-Object { $_.Status -eq 'Up' -and (Test-HotspotWfdAdapter $_) }
 }
 
 function New-HotspotPublisher($Options) {

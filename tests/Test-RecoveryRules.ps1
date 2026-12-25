@@ -30,7 +30,7 @@ function New-FakeRecoveryRule([string]$Service) {
         Name=$name; DisplayName=$name; PolicyStoreSourceType='Local'; PolicyStoreSource='PersistentStore'
         Direction='Inbound'; Action='Allow'; Enabled='True'; Profile='Any'; EdgeTraversalPolicy='Block'
         Group=''; Description=''; Owner=''; Platform=@(); RemoteDynamicKeywordAddresses=@()
-        LocalOnlyMapping=$false; LooseSourceMapping=$false
+        LocalOnlyMapping=$false; LooseSourceMapping=$false; PolicyAppId=''
         Port=$port; Address=$address
         Bound=[pscustomobject]@{InterfaceAlias=@($record.Alias)}
         Media=[pscustomobject]@{InterfaceType='Any'}
@@ -41,7 +41,7 @@ function New-FakeRecoveryRule([string]$Service) {
     }
 }
 function Reset-RecoveryMocks {
-    $script:fake = @{ Reads=0; Removed=@(); FailRead=$false; FailRemove=$false
+    $script:fake = @{ Reads=0; Removed=@(); FailRead=$false; FailRemove=$false; Aliases=@{}; Lookups=@()
         Rules=@(foreach ($entry in $record.Services) { New-FakeRecoveryRule $entry }) }
 }
 function Get-NetFirewallRule {
@@ -80,12 +80,25 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [
 Assert-RecoveryTest (!$errors) 'PowerShell syntax'
 foreach ($cmd in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)) {
     $name = $cmd.GetCommandName()
-    if ($name -in 'Assert-HotspotRecoveryFields','Get-HotspotRecoveryRules','Where-Object','Out-Null') { continue }
+    if ($name -in 'Assert-HotspotRecoveryFields','Get-HotspotRecoveryRules','Test-HotspotRuleBinding',
+                  'Resolve-HotspotInterfaceAlias','Where-Object','Out-Null') { continue }
+    if ($name -eq 'Add-Type') {
+        $owner = $cmd.Parent
+        while ($owner -and $owner -isnot [Management.Automation.Language.FunctionDefinitionAst]) {
+            $owner = $owner.Parent
+        }
+        if ($owner.Name -eq 'Resolve-HotspotInterfaceAlias') { continue }
+    }
     if (!$name -or $name -notmatch '^(Get|Remove)-NetFirewall\w+$') { throw "Unexpected command $name" }
     $resolved = Get-Command -Name $name -ErrorAction Stop
     Assert-RecoveryTest ($resolved.CommandType -eq 'Function' -and $resolved.ScriptBlock.File -eq $PSCommandPath) "mock $name"
 }
 . $file
+# Never load the native resolver. The mapping can change between preview and removal.
+function Resolve-HotspotInterfaceAlias([uint64]$Luid) {
+    $fake.Lookups += [string]$Luid
+    return $fake.Aliases[[string]$Luid]
+}
 
 function Assert-RecoveryDenied([hashtable]$Params, [string]$Label, [string]$Reason='无法确认归属') {
     $caught = ''
@@ -132,6 +145,66 @@ foreach ($invalid in @(
     Assert-RecoveryTest (!$fake.Reads) 'reject malformed records before query'
 }
 
+# A persistent rule may expose the interface LUID instead of its alias after reboot.
+# Adjacent values beyond 2^53 must remain distinct throughout validation.
+$number = '19984723363151872'
+$otherNumber = '19984723363151873'
+$withId = $record.Clone()
+$withId.NetLuid = $number
+foreach ($aliasText in @($record.Alias, 'Local Area Connection* 10')) {
+    Reset-RecoveryMocks
+    $legacy = $record.Clone()
+    $legacy.Alias = $aliasText
+    $fake.Aliases[$number] = $aliasText
+    foreach ($rule in $fake.Rules) { $rule.Bound.InterfaceAlias = @($number) }
+    $verified = @(Get-HotspotRecoveryRules @legacy)
+    Assert-RecoveryTest ($verified.Count -eq 3 -and !$fake.Removed.Count -and $number -cin $fake.Lookups) 'legacy LUID resolves to literal alias'
+    $fake.Aliases[$number] = 'Ethernet'
+    Assert-RecoveryDenied $legacy 'alias mapping changed after preview'
+    $fake.Aliases[$number] = $aliasText
+    Remove-HotspotRecoveryRules @legacy
+    Assert-RecoveryTest ($fake.Removed.Count -eq 3) 'legacy recovery after mapping is verified'
+}
+Reset-RecoveryMocks
+$fake.Rules[2].Bound.InterfaceAlias = @($number)
+Assert-RecoveryDenied $record 'unknown LUID without recorded identity'
+$fake.Aliases[$number] = '本地连接ABC 12 Ux'
+Assert-RecoveryDenied $record 'resolved alias must not be wildcard matched'
+Assert-RecoveryDenied $withId 'recorded LUID cannot override a conflicting alias'
+
+Reset-RecoveryMocks
+$fake.Rules[2].Bound.InterfaceAlias = @($number)
+$verified = @(Get-HotspotRecoveryRules @withId)
+Assert-RecoveryTest ($verified.Count -eq 3 -and !$fake.Removed.Count) 'mixed exact aliases and recorded LUID with no remaining mapping'
+$fake.Rules[2].Bound.InterfaceAlias = @($otherNumber)
+$fake.Aliases[$otherNumber] = $record.Alias
+Assert-RecoveryDenied $withId 'changed LUID cannot reuse the original alias after preview'
+$fake.Rules[2].Bound.InterfaceAlias = @($number,$otherNumber)
+Assert-RecoveryDenied $withId 'multiple LUIDs are not a single binding'
+$fake.Rules[2].Bound.InterfaceAlias = @($number)
+Remove-HotspotRecoveryRules @withId
+Assert-RecoveryTest ($fake.Removed.Count -eq 3) 'remove by validated original rules when adapter disappeared'
+
+Reset-RecoveryMocks
+$maxId = $record.Clone()
+$maxId.NetLuid = '18446744073709551615'
+$fake.Rules[0].Bound.InterfaceAlias = @($maxId.NetLuid)
+$fake.Aliases[$maxId.NetLuid] = $record.Alias
+Remove-HotspotRecoveryRules @maxId
+Assert-RecoveryTest ($fake.Removed.Count -eq 3) 'full UInt64 range with matching resolved alias'
+
+foreach ($invalidNumber in @('0', '01', '+1', '-1', ' 1', '1 ', ('1' + [char]10), '1.0', '1e4', '0x01', '18446744073709551616')) {
+    Reset-RecoveryMocks
+    $bad = $record.Clone()
+    $bad.NetLuid = $invalidNumber
+    Assert-RecoveryDenied $bad "invalid recorded LUID $invalidNumber" '防火墙恢复记录'
+    Assert-RecoveryTest (!$fake.Reads) 'reject invalid LUID before query'
+    $fake.Rules[2].Bound.InterfaceAlias = @($invalidNumber)
+    $fake.Aliases['1'] = $record.Alias
+    Assert-RecoveryDenied $record "invalid LUID in interface filter $invalidNumber"
+    Assert-RecoveryTest (!$fake.Lookups.Count) 'malformed LUID never reaches the resolver'
+}
+
 # A changed final rule must not allow any of the earlier rules to be removed.
 foreach ($change in @(
     { $r.Name = $r.Name.ToLowerInvariant() }, { $r.DisplayName = 'edited' },
@@ -147,7 +220,7 @@ foreach ($change in @(
     { $r.Bound.InterfaceAlias = '本地连接ABC 12 Ux' }, { $r.Bound.InterfaceAlias = @($record.Alias,'Ethernet') },
     { $r.Bound = @($r.Bound,$r.Bound) }, { $r.Media.InterfaceType = 'Wireless' },
     { $r.App.Program = 'Any' }, { $r.App.Program = 'C:\Temp\powershell.exe' }, { $r.App.Package = 'other' },
-    { $r.App.PolicyAppId = 'other' }, { $r.ServiceFilter.Service = 'other' },
+    { $r.App.PolicyAppId = 'other' }, { $r.PolicyAppId = 'other' }, { $r.ServiceFilter.Service = 'other' },
     { $r.Security.LocalUser = 'other' }, { $r.Security.Authentication = 'Required' },
     { $r.Security.OverrideBlockRules = $true }, { $r.Security = $null },
     { $fake.Rules += $r }

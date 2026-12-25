@@ -41,7 +41,13 @@ function Get-NetIPAddress {
 }
 function Get-ActiveWfd { if ($db.Active) { 'active' } }
 function Get-NetFirewallRule { $db.Rules }
-function Get-HotspotRecoveryRules($Id,$Services,$Alias,$Program) {
+function Get-HotspotRecoveryRules($Id,$Services,$Alias,$Program,$NetLuid) {
+    $db.PreviewLuid = $NetLuid
+    if ($db.Race -eq 'adapter') {
+        $record = ConvertFrom-Json -InputObject $db.Value
+        $record.NetLuid = '19984723363151873'
+        $db.Value = ConvertTo-Json -InputObject $record -Depth 3 -Compress
+    }
     if ($db.RuleConflict) { throw 'modified rule' }
     if ($db.Race -eq 'rename') {
         # The next read has the same full ID and instance but a different, valid name.
@@ -51,7 +57,8 @@ function Get-HotspotRecoveryRules($Id,$Services,$Alias,$Program) {
     }
     $db.Rules | Where-Object { $_.Name -ceq "DSH-$Id-DHCP" }
 }
-function Remove-HotspotRecoveryRules($Id,$Services,$Alias,$Program) {
+function Remove-HotspotRecoveryRules($Id,$Services,$Alias,$Program,$NetLuid) {
+    $db.CleanupLuid = $NetLuid
     if ($db.RuleFail) { throw 'mock rule failure' }
     if ($Services[0] -cne 'DHCP' -or $Alias -ne 'Test* adapter' -or !$Program) { throw 'invalid rule lookup' }
     $db.Removed++
@@ -63,10 +70,11 @@ function Remove-NetNat($InputObject) {
     $db.Removed++
     $db.Nats = @()
 }
-function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn, [switch]$LegacyName) {
+function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn, [switch]$LegacyName, [string]$NetLuid) {
     Reset-Fixture
     $state = New-HotspotNetworkState 5 9
     $state.HotspotAlias = 'Test* adapter'
+    $state.NetLuid = $NetLuid
     $state.Program = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
     $state.Services = @('DHCP')
     Save-HotspotRecoveryRecord $state
@@ -158,6 +166,22 @@ foreach ($legacy in $false,$true) {
 $state = New-InterruptedSession
 $db.Race = 'rename'
 Assert-Blocked 'journal changes from short to legacy name during preflight'
+
+$state = New-InterruptedSession -NetLuid '19984723363151872'
+$r = Get-HotspotRecoveryRecord
+Assert-Case ($r.NetLuid -is [string] -and $r.NetLuid -ceq $state.NetLuid) 'preserve 64-bit interface ID as text'
+Invoke-HotspotRecovery
+Assert-Case ($db.PreviewLuid -ceq $state.NetLuid -and $db.CleanupLuid -ceq $state.NetLuid -and $db.Removed -eq 2) 'verify the recorded interface twice'
+$state = New-InterruptedSession -NetLuid '19984723363151872'
+$db.Race = 'adapter'
+Assert-Blocked 'interface changed before removal'
+foreach ($invalid in @($null,'','0','+1','001','18446744073709551616',123,@('123','45'))) {
+    $state = New-InterruptedSession -NetLuid '19984723363151872'
+    $r = Get-HotspotRecoveryRecord
+    $r.NetLuid = $invalid
+    $db.Value = ConvertTo-Json -InputObject $r -Depth 3 -Compress
+    Assert-Blocked 'invalid LUID in journal'
+}
 
 $state = New-InterruptedSession
 $before = $db.Writes

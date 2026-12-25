@@ -47,9 +47,12 @@ To stop sharing, open `Hotspot.cmd` again and click **关闭热点** (Stop hotsp
 
 ## WinNAT conflicts and recovery
 
+After a reboot Windows can report a numeric interface identifier for a temporary firewall rule. The app checks it against the adapter recorded on this PC. For older sessions it asks Windows to resolve the identifier and requires an exact match with the stored name. The Wi-Fi Direct check also recognizes virtual adapters with localized descriptions. You do not need to copy adapter names from another PC.
+
 **Before upgrading from v1.0.0**, stop the hotspot in the old window. Extracting a fresh copy leaves system network settings in place. **检查网络** (Check network) inspects WinNAT without changing it.
 
 - After a crash or reboot, reconnect PPPoE, click **开启热点** (Start hotspot) and approve the UAC prompt. The app checks its previous session record and attempts to remove only the NAT and temporary firewall rules it can verify. It installs no background service.
+- Windows can restart Internet Connection Sharing immediately after a stop request. The app checks that the required UDP ports are free twice before continuing. If SharedAccess reclaims them, it can retry once after rechecking the adapters and the port owner. It will not force-stop other services.
 - An entry named exactly `DSHHotspot` uses the fixed name from v1.0.0. There is no matching v1.0.1 recovery record for that name. The app leaves it intact. Check with the owner before changing any shared network settings.
 - Other applications' NAT entries and entries with missing or mismatched ownership details are preserved. Avoid clearing all NAT entries. See the [WinNAT troubleshooting steps in Chinese](docs/performance.md#winnat).
 

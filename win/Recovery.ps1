@@ -55,6 +55,11 @@ function Get-HotspotRecoveryRecord {
             $r.Program -isnot [string] -or $r.Program -notmatch '\\powershell\.exe\z' -or
             $r.Instance -isnot [string] -or $r.Services -isnot [array] -or
             ($r.Services -join ',') -cnotmatch '\ADHCP(,DNS)?(,Proxy)?\z') { throw 'fields' }
+        # Old journals have no NetLuid. Never interpret a malformed value as
+        # an old journal or round a 64-bit identifier through a JSON number.
+        [uint64]$number = 0
+        if ($r.PSObject.Properties['NetLuid'] -and ($r.NetLuid -isnot [string] -or
+            $r.NetLuid -cnotmatch '\A[1-9][0-9]{0,19}\z' -or ![uint64]::TryParse($r.NetLuid,[ref]$number))) { throw 'interface' }
         foreach ($svc in $r.Services) {
             if ($svc -isnot [string] -or $svc -cnotin @('DHCP','DNS','Proxy')) { throw 'service' }
         }
@@ -72,9 +77,11 @@ function Save-HotspotRecoveryRecord($State) {
         Instance=[string]$State.NatInstance; Alias=$State.HotspotAlias
         Program=$State.Program; Services=[string[]]$State.Services
     }
+    if ($State.NetLuid) { $record.NetLuid = [string]$State.NetLuid }
     Set-HotspotStoredValue (ConvertTo-Json -InputObject $record -Compress -Depth 3)
     $check = Get-HotspotRecoveryRecord
-    if ($check.Id -cne $State.Id -or $check.Name -cne $State.NatName -or $check.Instance -cne [string]$State.NatInstance) {
+    if ($check.Id -cne $State.Id -or $check.Name -cne $State.NatName -or $check.Instance -cne [string]$State.NatInstance -or
+        $check.Alias -cne $State.HotspotAlias -or [string]$check.NetLuid -cne [string]$State.NetLuid) {
         throw '无法验证热点恢复记录，已中止启动。'
     }
     $State.Journaled = $true
@@ -132,7 +139,7 @@ function Get-HotspotRecoveryPlan {
         Assert-HotspotNatOwner $nats[0] $record.Name $record.Instance
     }
     if (!$record) { return }
-    $rules = @(Get-HotspotRecoveryRules -Id $record.Id -Services $record.Services -Alias $record.Alias -Program $record.Program)
+    $rules = @(Get-HotspotRecoveryRules -Id $record.Id -Services $record.Services -Alias $record.Alias -Program $record.Program -NetLuid $record.NetLuid)
     if (($nats.Count -or $rules.Count) -and @(Get-ActiveWfd).Count) {
         throw '有活动的 Wi-Fi Direct 设备。请先关闭其他热点或投屏，再重试恢复。'
     }
@@ -165,7 +172,9 @@ function Invoke-HotspotRecovery {
     $record = $plan.Record
     # Re-read after the slower firewall queries. Never remove by prefix.
     $current = Get-HotspotRecoveryRecord
-    if ($current.Id -cne $record.Id -or $current.Name -cne $record.Name -or $current.Instance -cne $record.Instance) {
+    if ($current.Id -cne $record.Id -or $current.Name -cne $record.Name -or $current.Instance -cne $record.Instance -or
+        $current.Alias -cne $record.Alias -or $current.NetLuid -cne $record.NetLuid -or $current.Program -cne $record.Program -or
+        ($current.Services -join ',') -cne ($record.Services -join ',') -or @(Get-ActiveWfd).Count) {
         throw '热点恢复记录已变化，已停止恢复。'
     }
     if ($plan.Nat) {
@@ -177,7 +186,7 @@ function Invoke-HotspotRecovery {
         Remove-NetNat -InputObject $list[0] -Confirm:$false -ErrorAction Stop
     }
     if ($plan.RuleCount) {
-        Remove-HotspotRecoveryRules -Id $record.Id -Services $record.Services -Alias $record.Alias -Program $record.Program
+        Remove-HotspotRecoveryRules -Id $record.Id -Services $record.Services -Alias $record.Alias -Program $record.Program -NetLuid $record.NetLuid
     }
     Clear-HotspotRecoveryRecord $record.Id
 }

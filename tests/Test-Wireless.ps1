@@ -33,6 +33,47 @@ function Get-TestFunction([string]$FileName, [string]$FunctionName) {
 . (Get-TestFunction 'Activate-Hotspot.ps1' 'Wait-HotspotIcsApproval')
 . (Get-TestFunction 'Common.ps1' 'Send-HotspotIcsApproval')
 
+. (Get-TestFunction 'Wireless.ps1' 'Test-HotspotWfdAdapter')
+. (Get-TestFunction 'Wireless.ps1' 'Get-ActiveWfd')
+
+function Get-NetAdapter {
+    param([switch]$IncludeHidden, $ErrorAction)
+    if (!$IncludeHidden -or $ErrorAction -ne 'Stop') { throw 'Expected a complete adapter snapshot' }
+    $script:cards
+}
+$bus = [guid]::NewGuid().ToString('B')
+$chinese = [pscustomobject]@{
+    ifIndex=10; Status='Disconnected'; InterfaceDescription='示例厂商 无线虚拟网卡'
+    HardwareInterface=$false; ComponentID="$bus\vwifimp_wfd"
+}
+$french = [pscustomobject]@{
+    ifIndex=11; Status='Up'; InterfaceDescription='Carte virtuelle sans fil'
+    HardwareInterface=$false; PnPDeviceID="$bus\VWIFIMP_WFD\5&1234&0&04"
+}
+$english = [pscustomobject]@{ifIndex=12; Status='Down'; InterfaceDescription='Microsoft Wi-Fi Direct Virtual Adapter #2'}
+foreach ($card in @($chinese, $french, $english, [pscustomobject]@{ComponentID='vwifimp_wfd'})) {
+    $identified = Test-HotspotWfdAdapter $card
+    Assert-WirelessTest ($identified -is [bool] -and $identified) 'identify Wi-Fi Direct independently of link status or locale'
+}
+$script:cards = @(
+    [pscustomobject]@{Status='Up'; HardwareInterface=$true; InterfaceDescription='Wi-Fi Direct Virtual Adapter'; ComponentID="$bus\vwifimp_wfd"}
+    [pscustomobject]@{Status='Up'; HardwareInterface=$true; InterfaceDescription='Wireless Wi-Fi 7'}
+    [pscustomobject]@{Status='Up'; InterfaceDescription='Virtual Ethernet Adapter'; ComponentID='vms_mp'}
+    [pscustomobject]@{Status='Up'; InterfaceDescription='Wi-Fi Direct'; ComponentID="$bus\vwifimp"}
+    [pscustomobject]@{Status='Up'; Name='Wi-Fi Direct Virtual Adapter'; ComponentID="$bus\vwifimp_wfd_extra"}
+    [pscustomobject]@{Status='Up'; ComponentID="other_vwifimp_wfd"; PnPDeviceID="$bus\vwifimp_wfd_other\1"}
+    [pscustomobject]@{Status='Up'; PnPDeviceID='PCI\wifi\vwifimp_wfd'}
+    [pscustomobject]@{Status='Up'; PnPDeviceID="$bus\vwifimp_wfd\"}
+)
+Assert-WirelessTest (!(Test-HotspotWfdAdapter $null)) 'missing adapter'
+Assert-WirelessTest (@(Get-ActiveWfd).Count -eq 0) 'ignore physical, unrelated virtual and partial device matches'
+$script:cards += $chinese, $french, $english
+$active = @(Get-ActiveWfd)
+Assert-WirelessTest ($active.Count -eq 1 -and $active[0].ifIndex -eq 11) 'only the active virtual Wi-Fi Direct interface'
+$chinese.Status = 'Up'
+$active = @(Get-ActiveWfd)
+Assert-WirelessTest ($active.Count -eq 2 -and 10 -in $active.ifIndex -and 11 -in $active.ifIndex) 'surface every active adapter so ambiguous ownership can be rejected'
+
 function Get-HotspotRadioState { $script:radio }
 foreach ($script:radio in 'On', 'Unknown') {
     Assert-WirelessTest (@(Assert-HotspotRadio).Count -eq 0) 'usable or undetermined radio does not block startup'
@@ -174,4 +215,4 @@ foreach ($field in 'Session','Challenge') {
     Assert-WirelessError { Send-HotspotIcsApproval $script:state.Session $script:state.Challenge } '已失效'
     Assert-WirelessTest (!$script:messages.Count) "reject malformed $field even if the supplied values match"
 }
-Write-Output 'Wireless offline checks passed (radio, event correlation, approval, cancellation and uplink changes).'
+Write-Output 'Wireless offline checks passed (Wi-Fi Direct identification, radio, event correlation, approval, cancellation and uplink changes).'
