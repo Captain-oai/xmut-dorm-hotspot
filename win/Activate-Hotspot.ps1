@@ -163,7 +163,10 @@ function Invoke-SharingSession($Link, $Options) {
         # Capture the initiating failure before any cleanup can throw.
         $baseError = $_.Exception.GetBaseException()
         $primary = $baseError.Message
-        if ($script:Step -eq 'WiFiDirect') {
+        if ($script:Step -eq 'Network' -and $network -and $network.FailedOperation -eq 'WinNAT') {
+            $script:Step = 'WinNAT'
+            $script:FailureCode = $network.FailureCode
+        } elseif ($script:Step -eq 'WiFiDirect') {
             $code = Get-HotspotWlanFailureCode $since $Options.Ssid
             if (!$code -and $baseError -is [Runtime.InteropServices.COMException]) {
                 $code = '0x{0:X8}' -f $baseError.HResult

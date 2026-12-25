@@ -28,7 +28,13 @@ function New-TestSession {
     New-HotspotNetworkState -HotspotIndex 5 -UpstreamIndex 9
 }
 function Get-NetAdapter { $fake.Adapter }
-function Get-NetNat { if ($fake.Nat) { $fake.Nat } }
+function Get-NetNat {
+    param($Name)
+    if ($fake.Nat) {
+        if ($Name -and $fake.Delayed -and ++$fake.Polls -ge $fake.Delayed) { $fake.Nat.Active = $true }
+        $fake.Nat
+    }
+}
 function Get-NetRoute { $fake.Routes }
 function Get-NetIPAddress { $fake.Addresses }
 function Get-NetIPInterface {
@@ -61,22 +67,27 @@ function Save-HotspotRecoveryRecord($State) {
         Assert-Test ($fake.Intent -ceq $State.NatName -and $fake.Nat.InstanceID -eq $State.NatInstance) 'record created instance'
         $fake.Checkpoint = $State.NatInstance
     } else {
-        Assert-Test (!$fake.Nat -and !$fake.Intent -and $State.NatName -ceq ('DSHHotspot-' + $State.Id)) 'unique session name'
+        Assert-Test (!$fake.Nat -and !$fake.Intent -and $State.NatName -ceq (Get-HotspotNatName $State.Id)) 'unique session name'
         $fake.Intent = $State.NatName
         $State.Journaled = $true
     }
 }
 function Clear-HotspotRecoveryRecord($Id) {
-    Assert-Test (!$fake.Nat -and $fake.Intent -ceq ('DSHHotspot-' + $Id)) 'clear only the finished session'
+    Assert-Test (!$fake.Nat -and $fake.Intent -ceq (Get-HotspotNatName $Id)) 'clear only the finished session'
     $fake.Intent = $null
 }
 function Assert-HotspotNatOwner($Nat,$Name,$Instance) {
     if ($Nat.Name -cne $Name -or $Instance -cne $Nat.InstanceID -or $Nat.InternalIPInterfaceAddressPrefix -ne '192.168.137.0/24') { throw 'changed NAT' }
 }
 function New-NetNat {
+    [CmdletBinding()]
     param($Name, $InternalIPInterfaceAddressPrefix)
+    if ($fake.NameLimit -and $Name.Length -gt $fake.NameLimit) {
+        $err = [Management.Automation.ErrorRecord]::new([ArgumentException]::new('invalid parameter'), 'Windows System Error 122', [Management.Automation.ErrorCategory]::InvalidArgument,$null)
+        $PSCmdlet.ThrowTerminatingError($err)
+    }
     Assert-Test (-not $fake.Nat -and $fake.Intent -ceq $Name) 'no existing NAT and intent already stored'
-    $fake.Nat = [pscustomobject]@{Name=$Name; InstanceID='test-nat'; InternalIPInterfaceAddressPrefix=$InternalIPInterfaceAddressPrefix; Active=$true}
+    $fake.Nat = [pscustomobject]@{Name=$Name; InstanceID='test-nat'; InternalIPInterfaceAddressPrefix=$InternalIPInterfaceAddressPrefix; Active=(!$fake.Delayed)}
     $fake.Nat
 }
 function Remove-NetNat {
@@ -173,6 +184,32 @@ foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.
     Assert-Test ($resolved.CommandType -eq 'Function' -and $resolved.ScriptBlock.File -eq $PSCommandPath) "missing offline double: $name"
 }
 . $file
+
+# Simulate providers with different name buffers. Never assume a particular
+# Windows release or a hard-coded adapter name. No real NAT is created here.
+foreach ($limit in 10,15,31,32,64) {
+    $state = New-TestSession
+    $fake.NameLimit = $limit
+    Assert-Test ($state.NatName.Length -eq 10 -and $state.NatName -cmatch '^HS[A-Z2-7]{8}$') 'portable alphanumeric NAT name'
+    Enable-HotspotNetwork $state
+    Restore-HotspotNetwork $state
+    Assert-Test ($state.Restored -and !$fake.Nat -and !$fake.Intent -and !$fake.Rules.Count) "clean stop under length cap $limit"
+}
+$state = New-TestSession
+$fake.NameLimit = 9
+Assert-Failure { Enable-HotspotNetwork $state } 'New-NetNat.*122'
+Assert-Test ($state.FailedOperation -eq 'WinNAT' -and $state.FailureCode -eq '0x0000007A' -and $state.Restored -and !$fake.Intent -and !$fake.Nat) 'surface native error 122 and roll back'
+$state = New-TestSession
+$fake.Delayed=3
+$fake.Polls=0
+Enable-HotspotNetwork $state
+Assert-Test ($fake.Polls -eq 3 -and $fake.Nat.Active) 'delayed NAT activation'
+Restore-HotspotNetwork $state
+$state = New-TestSession
+$fake.Delayed=99
+$fake.Polls=0
+Assert-Failure { Enable-HotspotNetwork $state } 'WinNAT 未及时激活'
+Assert-Test ($state.Restored -and !$fake.Nat -and !$fake.Intent -and $fake.Polls -eq 12) 'bounded activation timeout'
 
 $state = New-TestSession
 Enable-HotspotNetwork -State $state -EnableDns -EnableProxy

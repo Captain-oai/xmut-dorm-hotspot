@@ -25,7 +25,7 @@ function Set-HotspotStoredValue([string]$Value) {
 function Get-NetNat {
     $db.Read++
     if ($db.Denied) { throw [UnauthorizedAccessException]::new('mock denial') }
-    if ($db.Read -eq 2 -and $db.Race) {
+    if ($db.Read -eq 2 -and $db.Race -eq 'replace') {
         $n = $db.Nats[0].PSObject.Copy()
         $n.InstanceID = 'replaced'
         $db.Nats = @($n)
@@ -34,10 +34,21 @@ function Get-NetNat {
 }
 function Get-NetNatStaticMapping { $db.Mappings }
 function Get-NetNatExternalAddress { $db.Addresses }
+function Get-NetIPAddress {
+    [pscustomobject]@{IPAddress='192.0.2.13';AddressState='Preferred'}
+    [pscustomobject]@{IPAddress='198.51.100.8';AddressState='Preferred'}
+    [pscustomobject]@{IPAddress='203.0.113.15';AddressState='Duplicate'}
+}
 function Get-ActiveWfd { if ($db.Active) { 'active' } }
 function Get-NetFirewallRule { $db.Rules }
 function Get-HotspotRecoveryRules($Id,$Services,$Alias,$Program) {
     if ($db.RuleConflict) { throw 'modified rule' }
+    if ($db.Race -eq 'rename') {
+        # The next read has the same full ID and instance but a different, valid name.
+        $record = ConvertFrom-Json -InputObject $db.Value
+        $record.Name = "DSHHotspot-$Id"
+        $db.Value = ConvertTo-Json -InputObject $record -Depth 3 -Compress
+    }
     $db.Rules | Where-Object { $_.Name -ceq "DSH-$Id-DHCP" }
 }
 function Remove-HotspotRecoveryRules($Id,$Services,$Alias,$Program) {
@@ -52,7 +63,7 @@ function Remove-NetNat($InputObject) {
     $db.Removed++
     $db.Nats = @()
 }
-function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn) {
+function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn, [switch]$LegacyName) {
     Reset-Fixture
     $state = New-HotspotNetworkState 5 9
     $state.HotspotAlias = 'Test* adapter'
@@ -68,6 +79,13 @@ function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn) {
     $state.NatInstance = 'unique-id'
     Save-HotspotRecoveryRecord $state
     $db.Rules = @([pscustomobject]@{Name="DSH-$($state.Id)-DHCP"})
+    if ($LegacyName) {
+        # Simulate a valid journal written by the previous release, independently
+        # of the current writer. Only the NAT naming convention has changed.
+        $record = ConvertFrom-Json -InputObject $db.Value
+        $state.NatName = $record.Name = $db.Nats[0].Name = "DSHHotspot-$($state.Id)"
+        $db.Value = ConvertTo-Json -InputObject $record -Depth 3 -Compress
+    }
     return $state
 }
 function Assert-Blocked([string]$Reason) {
@@ -77,6 +95,26 @@ function Assert-Blocked([string]$Reason) {
     Assert-Case ($failed -and !$db.Removed -and $writes -eq $db.Writes) $Reason
 }
 
+# Fixed Base32 vectors use the first ten hex digits in most-significant-bit
+# order, not Guid.ToByteArray()'s little-endian field representation.
+foreach ($pair in @(
+    @('00000000000000000000000000000000','HSAAAAAAAA'),
+    @('ffffffffffffffffffffffffffffffff','HS77777777'),
+    @('80000000010000000000000000000000','HSQAAAAAAB'),
+    @('00443214da634adf9f0673dac3d8bca2','HSABCDEFG2'),
+    @('01234567890000000000000000000000','HSAERUKZ4J'),
+    @('0123456789ffffffffffffffffffffff','HSAERUKZ4J')
+)) {
+    $name = Get-HotspotNatName $pair[0]
+    Assert-Case ($name -is [string] -and $name -ceq $pair[1]) "known Base32 vector $($pair[0])"
+}
+$state = New-InterruptedSession
+$record = Get-HotspotRecoveryRecord
+Assert-Case ($state.Id -cmatch '\A[0-9a-f]{32}\z' -and $record.Id -ceq $state.Id) 'full hexadecimal journal ID'
+Assert-Case ($state.NatName -cmatch '\AHS[A-Z2-7]{8}\z' -and $state.NatName.Length -eq 10 -and
+    $state.NatName -ceq (Get-HotspotNatName $state.Id) -and $record.Name -ceq $state.NatName) 'session and journal use the derived short NAT name'
+Assert-Case ($db.Rules[0].Name -ceq "DSH-$($state.Id)-DHCP") 'firewall names retain the complete session ID'
+
 Reset-Fixture
 Assert-Case (!(Get-HotspotRecoveryHint)) 'clean machine'
 Invoke-HotspotRecovery
@@ -85,10 +123,41 @@ $db.Denied=$true
 Assert-Case ((Get-HotspotRecoveryHint) -match '权限') 'unprivileged hint'
 Assert-Blocked 'denied elevated reads do not change anything'
 $db.Denied=$false
-foreach ($name in 'DSHHotspot','AnotherSharingTool','DSHHotspot-00000000000000000000000000000000') {
+foreach ($name in 'HSABCDEFG2','DSHHotspot','AnotherSharingTool','DSHHotspot-00000000000000000000000000000000') {
     $db.Nats = @([pscustomobject]@{Name=$name;InternalIPInterfaceAddressPrefix='192.168.137.0/24'})
     Assert-Blocked "no record: $name"
 }
+
+$state = New-InterruptedSession -LegacyName
+$record = Get-HotspotRecoveryRecord
+Assert-Case ($record.Name -ceq "DSHHotspot-$($state.Id)" -and $record.Id -ceq $state.Id) 'accept the previous full-length journal name'
+Invoke-HotspotRecovery
+Assert-Case (!$db.Nats.Count -and !$db.Value -and !$db.Rules.Count -and $db.Removed -eq 2) 'recover verified previous-release NAT and firewall rule'
+
+foreach ($legacy in $false,$true) {
+    foreach ($fault in 'missing','otherId','wrongName','wrongCase','differentInstance') {
+        $state = New-InterruptedSession -LegacyName:$legacy
+        $record = ConvertFrom-Json -InputObject $db.Value
+        # Change the first digit so that even the 40-bit derived name changes.
+        $otherId = if ($state.Id[0] -eq '0') { 'f' + $state.Id.Substring(1) } else { '0' + $state.Id.Substring(1) }
+        switch ($fault) {
+            'otherId' { $record.Id = $otherId }
+            'wrongName' {
+                # Even matching NAT and journal names must correspond to the recorded ID.
+                $record.Name = if ($legacy) { "DSHHotspot-$otherId" } else { Get-HotspotNatName $otherId }
+                $db.Nats[0].Name = $record.Name
+            }
+            'wrongCase' { $record.Name = $db.Nats[0].Name = $state.NatName.ToLowerInvariant() }
+            'differentInstance' { $db.Nats[0].InstanceID = 'foreign-instance' }
+        }
+        $db.Value = if ($fault -eq 'missing') { $null } else { ConvertTo-Json -InputObject $record -Depth 3 -Compress }
+        Assert-Blocked "reject inconsistent ownership ($fault, legacy=$legacy)"
+        Assert-Case ($db.Nats.Count -eq 1 -and $db.Rules.Count -eq 1) 'leave unverified resources intact'
+    }
+}
+$state = New-InterruptedSession
+$db.Race = 'rename'
+Assert-Blocked 'journal changes from short to legacy name during preflight'
 
 $state = New-InterruptedSession
 $before = $db.Writes
@@ -100,6 +169,27 @@ Invoke-HotspotRecovery
 Assert-Case (!$db.Nats.Count -and !$db.Value -and $db.Removed -eq 2 -and $db.Rules.Count -eq 1 -and $db.Rules[0].Name -eq 'other-software') 'recover own resources only'
 Invoke-HotspotRecovery
 Assert-Case ($db.Removed -eq 2) 'idempotent second start'
+$state = New-InterruptedSession
+$db.Addresses = @(
+    [pscustomobject]@{NatName=$state.NatName;IPAddress='192.0.2.13';PortStart=51000;PortEnd=51099}
+    [pscustomobject]@{NatName=$state.NatName;IPAddress='198.51.100.8';PortStart=14000;PortEnd=14127}
+    [pscustomobject]@{NatName='unrelated';IPAddress='203.0.113.7';PortStart=3;PortEnd=4}
+)
+Invoke-HotspotRecovery
+Assert-Case (!$db.Value -and !$db.Nats.Count -and $db.Removed -eq 2) 'automatic WinNAT host address pools on multiple interfaces'
+foreach ($case in 'notLocal','duplicate','foreignPort','badRange','outOfRange') {
+    $state = New-InterruptedSession
+    $reserved = [pscustomobject]@{NatName=$state.NatName;IPAddress='192.0.2.13';PortStart=51000;PortEnd=51099}
+    switch ($case) {
+        'notLocal' { $reserved.IPAddress='203.0.113.9' }
+        'duplicate' { $reserved.IPAddress='203.0.113.15' }
+        'foreignPort' { $reserved.PortEnd=$reserved.PortStart }
+        'badRange' { $reserved.PortStart=0 }
+        'outOfRange' { $reserved.PortEnd=65536 }
+    }
+    $db.Addresses=@($reserved)
+    Assert-Blocked $case
+}
 $state = New-InterruptedSession -IntentOnly
 Invoke-HotspotRecovery
 Assert-Case (!$db.Value -and !$db.Removed) 'crash before provider call'

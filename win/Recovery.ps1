@@ -49,7 +49,8 @@ function Get-HotspotRecoveryRecord {
         $r = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
         if (($r.Version -isnot [int] -and $r.Version -isnot [long]) -or $r.Version -ne 1 -or
             $r.Name -isnot [string] -or $r.Subnet -isnot [string] -or $r.Id -isnot [string] -or $r.Id -cnotmatch '\A[0-9a-f]{32}\z' -or
-            $r.Subnet -cne '192.168.137.0/24' -or $r.Name -cne ('DSHHotspot-' + $r.Id) -or
+            $r.Subnet -cne '192.168.137.0/24' -or
+            ($r.Name -cne (Get-HotspotNatName $r.Id) -and $r.Name -cne ('DSHHotspot-' + $r.Id)) -or
             $r.Alias -isnot [string] -or [string]::IsNullOrWhiteSpace($r.Alias) -or $r.Alias -match '[\x00-\x1f]' -or
             $r.Program -isnot [string] -or $r.Program -notmatch '\\powershell\.exe\z' -or
             $r.Instance -isnot [string] -or $r.Services -isnot [array] -or
@@ -73,7 +74,7 @@ function Save-HotspotRecoveryRecord($State) {
     }
     Set-HotspotStoredValue (ConvertTo-Json -InputObject $record -Compress -Depth 3)
     $check = Get-HotspotRecoveryRecord
-    if ($check.Id -cne $State.Id -or $check.Instance -cne [string]$State.NatInstance) {
+    if ($check.Id -cne $State.Id -or $check.Name -cne $State.NatName -or $check.Instance -cne [string]$State.NatInstance) {
         throw '无法验证热点恢复记录，已中止启动。'
     }
     $State.Journaled = $true
@@ -93,15 +94,28 @@ function Clear-HotspotRecoveryRecord([string]$Id) {
 }
 
 function Assert-HotspotNatOwner($Nat, [string]$Name, [string]$Instance) {
-    if ($Name -cnotmatch '\ADSHHotspot-[0-9a-f]{32}\z' -or $Nat.Name -cne $Name -or
+    if ($Name -cnotmatch '\A(?:HS[A-Z2-7]{8}|DSHHotspot-[0-9a-f]{32})\z' -or $Nat.Name -cne $Name -or
         $Nat.InternalIPInterfaceAddressPrefix -cne '192.168.137.0/24' -or
         ($Instance -and [string]$Nat.InstanceID -cne $Instance) -or
         $Nat.ExternalIPInterfaceAddressPrefix) {
         throw '同名 WinNAT 的标识或网段已变化，保留原配置。请核对网络设置。'
     }
-    if (@(Get-NetNatStaticMapping -ErrorAction Stop | Where-Object NatName -eq $Name).Count -or
-        @(Get-NetNatExternalAddress -ErrorAction Stop | Where-Object NatName -eq $Name).Count) {
-        throw '热点 WinNAT 包含额外的端口映射或外部地址，已保留以免影响其他软件。'
+    if (@(Get-NetNatStaticMapping -ErrorAction Stop | Where-Object NatName -eq $Name).Count) {
+        throw '热点 WinNAT 包含额外的静态端口映射，已保留以免影响其他软件。'
+    }
+    # An automatic NAT (no external prefix) reserves port pools on host IPv4
+    # addresses. These are not static port forwards. Do not assume how many
+    # addresses exist or hard-code a port range, adapter name or system locale.
+    $endpoints = @(Get-NetNatExternalAddress -ErrorAction Stop | Where-Object NatName -eq $Name)
+    if ($endpoints.Count) {
+        $local = @(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
+            Where-Object { $_.AddressState -notin @('Duplicate','Invalid') })
+        foreach ($item in $endpoints) {
+            if (!$item.IPAddress -or $item.IPAddress -notin $local.IPAddress -or
+                [int]$item.PortStart -lt 1 -or [int]$item.PortEnd -le [int]$item.PortStart -or [int]$item.PortEnd -gt 65535) {
+                throw '热点 WinNAT 的外部地址或端口范围无法确认，已保留原配置。'
+            }
+        }
     }
 }
 
@@ -151,7 +165,7 @@ function Invoke-HotspotRecovery {
     $record = $plan.Record
     # Re-read after the slower firewall queries. Never remove by prefix.
     $current = Get-HotspotRecoveryRecord
-    if ($current.Id -cne $record.Id -or $current.Instance -cne $record.Instance) {
+    if ($current.Id -cne $record.Id -or $current.Name -cne $record.Name -or $current.Instance -cne $record.Instance) {
         throw '热点恢复记录已变化，已停止恢复。'
     }
     if ($plan.Nat) {

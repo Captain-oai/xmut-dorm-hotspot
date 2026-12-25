@@ -75,7 +75,8 @@ function Get-HotspotUplink([string]$Alias) {
 }
 function New-HotspotNetworkState($HotspotIndex,$UpstreamIndex) {
     if ($HotspotIndex -ne 73 -or $UpstreamIndex -ne 54) { throw 'Incorrect interface' }
-    [pscustomobject]@{ Restored=$false; NatName='DSHHotspot-00000000000000000000000000000001'; NatInstance='session-instance' }
+    # The NAT is named from the first 40 bits. Keep the full ID for the session.
+    [pscustomobject]@{ Restored=$false; Id='00443214da634adf9f0673dac3d8bca2'; NatName='HSABCDEFG2'; NatInstance='session-instance' }
 }
 function Enable-HotspotNetwork($State,[switch]$EnableDns,[switch]$EnableProxy,[switch]$AllowIcsPause,[scriptblock]$ConfirmIcsPause) {
     if ($EnableProxy -or $AllowIcsPause -or [bool]$EnableDns -ne $script:failDns) { throw 'Unexpected switch state' }
@@ -85,8 +86,10 @@ function Get-NetIPAddress($InterfaceIndex,$AddressFamily,$ErrorAction) {
     [pscustomobject]@{IPAddress='192.168.137.1'; PrefixLength=24; AddressState='Preferred'}
 }
 function Get-NetNat($Name,$ErrorAction) {
-    if ($Name -cne 'DSHHotspot-00000000000000000000000000000001') { throw 'Monitor must use this session NAT' }
-    [pscustomobject]@{Active=$true; InstanceID='session-instance'; InternalIPInterfaceAddressPrefix='192.168.137.0/24'}
+    if ($Name -cne 'HSABCDEFG2') { throw 'Monitor must query the exact short NAT name for this session' }
+    $script:natChecks++
+    $instance = if ($script:ap.Mode -eq 'NatReplaced') { 'replacement-instance' } else { 'session-instance' }
+    [pscustomobject]@{Name=$Name; Active=$true; InstanceID=$instance; InternalIPInterfaceAddressPrefix='192.168.137.0/24'}
 }
 function Restore-HotspotNetwork($State) {
     if ([DshDhcp]::IsRunning -or $script:ap.Status -ne 'Started') { throw 'Invalid rollback order' }
@@ -100,9 +103,10 @@ $fn = $tree.Find({param($node) $node -is [Management.Automation.Language.Functio
 if (!$fn -or $errors.Count) { throw 'Cannot load isolated session function' }
 . ([scriptblock]::Create($fn.Extent.Text))
 $script:line=[pscustomobject]@{Name='Test'; Index=54; Address='192.0.2.9'; Mtu=1492; Dns=@('192.0.2.53','198.51.100.53')}
-$modes = 'Normal','Drop','DnsFailed','StartFailed','Aborted','StopThrewAfterSuccess','StopDelayed','StopFailed','BothFailed'
+$modes = 'Normal','Drop','NatReplaced','DnsFailed','StartFailed','Aborted','StopThrewAfterSuccess','StopDelayed','StopFailed','BothFailed'
 foreach ($mode in $modes) {
     $script:checks = 0
+    $script:natChecks = 0
     $script:ap = New-Object DummyPublisher
     $script:ap.Mode = $mode
     $script:phase = 'Starting'
@@ -126,6 +130,9 @@ foreach ($mode in $modes) {
         $script:restored -eq $beforeNetwork -or $script:ready -ne $expectedReady) {
         throw "Session cleanup or readiness failure in $mode. $failure"
     }
+    if (($expectedReady -or $mode -eq 'NatReplaced') -and $script:natChecks -lt 1) {
+        throw "Missing NAT monitoring in $mode"
+    }
     if ($beforeNetwork) {
         $expected = if ($mode -eq 'Aborted') { 'Aborted' } else { 'Created' }
         if ($script:ap.StopCalls -ne 0 -or $script:ap.Status -ne $expected) {
@@ -146,6 +153,9 @@ foreach ($mode in $modes) {
             if ($failure -notmatch '0x80342002' -or $script:FailureCode -ne '0x80342002' -or $script:Step -ne 'WiFiDirect') {
                 throw "Missing WLAN abort reason. $failure"
             }
+        }
+        'NatReplaced' {
+            if ($failure -notmatch 'NAT' -or $script:ready) { throw "Same-name replacement must prevent readiness. $failure" }
         }
         'DnsFailed' {
             if ($failure -notlike '*test relay failure*') { throw "Missing DNS error. $failure" }

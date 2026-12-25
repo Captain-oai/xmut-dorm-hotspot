@@ -192,6 +192,9 @@ try {
         }
         if ($state.Phase -eq 'Error' -and $state.Time -and ([DateTimeOffset]$state.Time).UtcDateTime -lt $script:openedAt) {
             $note = $state.Message
+            if ($state.Step -eq 'Network' -and !$state.Code -and $note -match '^(传递给方法的一个或多个参数值无效。?|One or more parameter values passed to the method were invalid\.?)$') {
+                $note = '上次配置网络时发生参数错误。当前版本已缩短 WinNAT 名称，请点“检查网络”后重新开启。'
+            }
             if ($note -match '^部分设置未能恢复，请检查网络。\s*Wi-Fi Direct\s*$' -and !$state.Step) {
                 $when = ([DateTimeOffset]$state.Time).LocalDateTime
                 $code = Get-HotspotWlanFailureCode ($when.AddSeconds(-20)) $ui.Ssid.Text ($when.AddSeconds(1))

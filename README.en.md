@@ -53,7 +53,7 @@ To stop sharing, open `Hotspot.cmd` again and click **关闭热点** (Stop hotsp
 - An entry named exactly `DSHHotspot` uses the fixed name from v1.0.0. There is no matching v1.0.1 recovery record for that name. The app leaves it intact. Check with the owner before changing any shared network settings.
 - Other applications' NAT entries and entries with missing or mismatched ownership details are preserved. Avoid clearing all NAT entries. See the [WinNAT troubleshooting steps in Chinese](docs/performance.md#winnat).
 
-Each v1.0.1 session uses a unique NAT name. The elevated process stores a recovery record under `HKEY_LOCAL_MACHINE`. Normal shutdown attempts to restore changes immediately. After an interruption, check Internet Connection Sharing, adapter addresses and IPv4 forwarding separately.
+The revised v1.0.1 build uses a 10-character ASCII NAT name to avoid Windows error 122 on systems that reject long names. The recovery record retains the full session identifier. The elevated process stores a recovery record under `HKEY_LOCAL_MACHINE`. Normal shutdown attempts to restore changes immediately. After an interruption, check Internet Connection Sharing, adapter addresses and IPv4 forwarding separately.
 
 See the [Chinese README](README.md), [iOS guide](docs/client-ios.md) and [Android guide](docs/client-android.md) for connection details.
 

@@ -1,6 +1,20 @@
 ﻿# Windows PowerShell 5.1. Dot sourcing this file does not touch the network.
 # One state per run. Stop listeners before Restore-HotspotNetwork, and stop
 # the Wi-Fi Direct publisher afterwards, while the interface is still present.
+# Use ten ASCII characters on every host. Some WinNAT providers fail with
+# ERROR_INSUFFICIENT_BUFFER (122) when given a GUID-length name. The complete
+# random GUID stays in the protected recovery record and firewall rule names.
+function Get-HotspotNatName([string]$Id) {
+    if ($Id -cnotmatch '\A[0-9a-f]{32}\z') { throw '热点会话标识无效。' }
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+    $bits = [Convert]::ToInt64($Id.Substring(0,10),16)
+    $name = 'HS'
+    for ($offset = 35; $offset -ge 0; $offset -= 5) {
+        $name += $alphabet[[int](($bits -shr $offset) -band 31)]
+    }
+    return $name
+}
+
 function New-HotspotNetworkState {
     param(
         [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$HotspotIndex,
@@ -10,8 +24,9 @@ function New-HotspotNetworkState {
     $id = [guid]::NewGuid().ToString('N')
     [pscustomobject]@{
         HotspotIndex = $HotspotIndex; UpstreamIndex = $UpstreamIndex
-        Gateway = '192.168.137.1'; Subnet = '192.168.137.0/24'; NatName = "DSHHotspot-$id"
+        Gateway = '192.168.137.1'; Subnet = '192.168.137.0/24'; NatName = (Get-HotspotNatName $id)
         Id = $id; Journaled = $false; Services = @()
+        FailedOperation = ''; FailureCode = ''
         Program = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
         Started = $false; Restored = $true; RestoreErrors = @()
         HotspotGuid = $null; HotspotAlias = $null
@@ -256,11 +271,36 @@ function Enable-HotspotNetwork {
         if ($EnableProxy) { $State.Services += 'Proxy' }
         Save-HotspotRecoveryRecord $State
         Assert-HotspotAvailable $State
-        $nat = New-NetNat -Name $State.NatName -InternalIPInterfaceAddressPrefix $State.Subnet -ErrorAction Stop
+        # Do not retry with an unrelated name or attach to an existing NAT.
+        try {
+            $nat = New-NetNat -Name $State.NatName -InternalIPInterfaceAddressPrefix $State.Subnet -ErrorAction Stop
+        } catch {
+            $State.FailedOperation = 'WinNAT'
+            $reason = $_.Exception.GetBaseException().Message
+            $errorId = [string]$_.FullyQualifiedErrorId
+            if ($errorId -match 'Windows System Error (\d{1,9})(?:,|$)') {
+                $number = [int]$Matches[1]
+                $State.FailureCode = '0x{0:X8}' -f $number
+                if ($number -eq 122) {
+                    throw 'Windows 创建共享网络失败（New-NetNat，错误 122，缓冲区不足）。已使用短名称。请检查系统 WinNAT 组件并保留错误码。'
+                }
+                throw "Windows 创建共享网络失败（New-NetNat，错误 $number）。$reason"
+            }
+            throw "Windows 创建共享网络失败（New-NetNat）。$reason"
+        }
         $State.NatInstance = [string]$nat.InstanceID
         $State.NatCreated = $true
         Save-HotspotRecoveryRecord $State
-        if (-not $nat.Active) { throw 'WinNAT 未激活。' }
+        # The provider can return before the network becomes active.
+        for ($n=0; !$nat.Active -and $n -lt 12; $n++) {
+            Start-Sleep -Milliseconds 250
+            $nat = Get-NetNat -Name $State.NatName -ErrorAction Stop
+            if (!$nat -or $nat.Name -cne $State.NatName -or $nat.InternalIPInterfaceAddressPrefix -ne $State.Subnet -or
+                ($State.NatInstance -and [string]$nat.InstanceID -cne $State.NatInstance)) {
+                throw '等待 WinNAT 激活时配置已变化，已停止启动。'
+            }
+        }
+        if (-not $nat.Active) { throw 'WinNAT 未及时激活，请检查系统共享组件后重试。' }
         foreach ($index in @($State.HotspotIndex, $State.UpstreamIndex)) {
             $link = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
             if ($link.Forwarding -eq 'Disabled') {
