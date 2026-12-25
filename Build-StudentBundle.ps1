@@ -11,7 +11,7 @@ $zip = Join-Path $OutputDirectory 'PPPoE-Hotspot-Windows.zip'
 $sourceZip = Join-Path $OutputDirectory 'PPPoE-Hotspot-Source.zip'
 $manifest = Join-Path $OutputDirectory 'SHA256SUMS.txt'
 $public = @(
-    'Hotspot.cmd','README.md','README.en.md','LICENSE',
+    'XMUT-hotspot.exe','Hotspot.cmd','README.md','README.en.md','LICENSE',
     'win/Hotspot.cmd','win/Hotspot.ps1','win/Hotspot.xaml','win/Common.ps1',
     'win/Activate-Hotspot.ps1','win/NetworkState.ps1','win/Upstream.ps1',
     'win/Wireless.ps1','win/WifiRadio.cs','win/Recovery.ps1','win/RecoveryRules.ps1',
@@ -21,7 +21,8 @@ $public = @(
     'docs/logo.svg','docs/window.png'
 )
 $extra = @(
-    'Build-StudentBundle.ps1','MAINTAINERS.md','CONTRIBUTING.md','SECURITY.md','CHANGELOG.md',
+    'Build-StudentBundle.ps1','Build-Launcher.ps1','MAINTAINERS.md','CONTRIBUTING.md','SECURITY.md','CHANGELOG.md',
+    'win/Launcher.cs','docs/logo.ico',
     'docs/social-preview.png','.github/workflows/tests.yml',
     '.github/ISSUE_TEMPLATE/bug_report.md','.github/ISSUE_TEMPLATE/feature_request.md','.github/PULL_REQUEST_TEMPLATE.md',
     'tests/Test-Wireless.ps1','tests/Test-WifiRadio.ps1','tests/Test-WfdHardware.ps1',
@@ -47,7 +48,7 @@ foreach ($file in $all) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing file: $file" }
     if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link: $file" }
     $bytes = [IO.File]::ReadAllBytes($path)
-    if ($file -notlike '*.png') {
+    if ($file -notlike '*.png' -and $file -notlike '*.exe' -and $file -notlike '*.ico') {
         $text = [Text.Encoding]::UTF8.GetString($bytes)
         if ($file -eq 'LICENSE') {
             # Keep the license text. Use the project's collective byline for the anonymized copy.
@@ -71,11 +72,16 @@ foreach ($file in $all) {
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     [IO.File]::WriteAllBytes($path, $contents[$file])
 }
-function Write-VerifiedBundle([string]$Path, [string[]]$Files) {
+function Get-EntryName([string]$File, [bool]$LauncherAtRoot) {
+    if ($LauncherAtRoot -and $File -eq 'XMUT-hotspot.exe') { return $File }
+    return 'PPPoE-Hotspot/' + $File
+}
+function Write-VerifiedBundle([string]$Path, [string[]]$Files, [switch]$LauncherAtRoot) {
+    $rootLauncher = [bool]$LauncherAtRoot
     $archive = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($file in $Files) {
-            $entry = $archive.CreateEntry(('PPPoE-Hotspot/' + $file))
+            $entry = $archive.CreateEntry((Get-EntryName $file $rootLauncher))
             $entry.LastWriteTime = [DateTimeOffset]::new(2026,12,25,0,0,0,[TimeSpan]::Zero)
             $stream = $entry.Open()
             try { $stream.Write($contents[$file],0,$contents[$file].Length) } finally { $stream.Dispose() }
@@ -85,7 +91,7 @@ function Write-VerifiedBundle([string]$Path, [string[]]$Files) {
     try {
         if ($archive.Entries.Count -ne $Files.Count) { throw 'Wrong ZIP entry count' }
         foreach ($file in $Files) {
-            $entry = $archive.GetEntry(('PPPoE-Hotspot/' + $file))
+            $entry = $archive.GetEntry((Get-EntryName $file $rootLauncher))
             if (!$entry) { throw "File missing from archive: $file" }
             $stream = $entry.Open()
             $mem = [IO.MemoryStream]::new()
@@ -96,7 +102,7 @@ function Write-VerifiedBundle([string]$Path, [string[]]$Files) {
         }
     } finally { $archive.Dispose() }
 }
-Write-VerifiedBundle $zip $public
+Write-VerifiedBundle $zip $public -LauncherAtRoot
 Write-VerifiedBundle $sourceZip $all
 $sums = foreach ($item in $zip,$sourceZip) {
     $hash = (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash

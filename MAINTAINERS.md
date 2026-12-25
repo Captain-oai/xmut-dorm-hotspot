@@ -1,4 +1,4 @@
-# 宽带热点 v1.0.1 维护与验收
+# 宽带热点 v1.0.2 维护与验收
 
 学生日常使用请看 [使用说明](README.md)。此文档供维护者在 Windows 11 上复测和本地打包。运行环境是 Windows PowerShell 5.1。所有命令在源码根目录执行。
 
@@ -94,8 +94,16 @@ Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias, IPAddress, 
 
 ## 生成本地交付包
 
+修改启动器后，先重建 `XMUT-hotspot.exe`：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-Launcher.ps1
+```
+
+再生成两个 ZIP：
+
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory .\dist
 ```
 
-指定全新的输出目录。打包脚本按文件清单导出，检查可疑文本、逐项回读两个 ZIP 并写入 `SHA256SUMS.txt`。学生包仅包含运行文件与指南。源码包另含测试、此文档及打包工具。不要上传历史仓库、运行目录或原始诊断数据。自动检查无法替代发布前人工复核，尤其要检查图片、许可署名和测试样本。
+指定全新的输出目录。打包脚本按文件清单导出，检查可疑文本、逐项回读两个 ZIP 并写入 `SHA256SUMS.txt`。学生包根目录包含 `XMUT-hotspot.exe`，运行时文件与指南位于 `PPPoE-Hotspot/` 内。源码包另含测试、此文档及打包工具。不要上传历史仓库、运行目录或原始诊断数据。自动检查无法替代发布前人工复核，尤其要检查图片、许可署名和测试样本。

@@ -1,4 +1,4 @@
-# PPPoE Hotspot (Windows) · v1.0.1
+# PPPoE Hotspot (Windows) · v1.0.2
 
 Share an existing Windows PPPoE connection with phones and tablets over Wi‑Fi.
 
@@ -24,6 +24,7 @@ This is a personal open-source project and is not affiliated with Xiamen Univers
 - Preflight checks for WinNAT, port conflicts, ICS, Wi‑Fi radio and Wi‑Fi Direct adapters; temporary changes are cleaned up on stop.
 - Password stored with Windows DPAPI; no campus account, broadband password or browsing data is collected.
 - No Python, Node.js or mobile app required: Windows 11 + built-in PowerShell 5.1.
+- Desktop launcher: double-click `XMUT-hotspot.exe` to start without a console window; `Hotspot.cmd` stays as a fallback.
 
 ## Requirements
 
@@ -31,7 +32,7 @@ This is a personal open-source project and is not affiliated with Xiamen Univers
 - A Wi‑Fi adapter and driver that support Wi‑Fi Direct, with the Wi‑Fi radio switched on.
 - An active Windows PPPoE connection (RAS). Multiple PPPoE connections are supported by filling in the connection name.
 - WinNAT and Windows Firewall components available.
-- Only one v1.0.1 hotspot can run on a PC at a time, even across Windows accounts. Another application's WinNAT configuration will block startup. Check the entries with `Get-NetNat`.
+- Only one hotspot instance can run on a PC at a time, even across Windows accounts. Another application's WinNAT configuration will block startup. Check the entries with `Get-NetNat`.
 - PPPoE must remain the preferred route. A VPN or tunnel taking priority can prevent sharing.
 - IPv4 only; the hotspot subnet is `192.168.137.0/24`.
 
@@ -40,10 +41,10 @@ Campus authentication is not handled by this tool. It works with any Windows PPP
 ## Quick start
 
 1. Connect the Ethernet cable, complete your school's authentication, and dial the PPPoE connection in Windows. Confirm the PC has internet access. Turn on the Wi‑Fi radio; no Wi‑Fi connection is needed for the hotspot itself.
-2. Extract the whole folder and double-click `Hotspot.cmd` in the root. Optionally click **检查网络** (Check network) first. Confirm the hotspot name and password, click **开启热点** (Start hotspot), and approve the UAC prompt for the current Windows account.
+2. Extract the whole folder and double-click `XMUT-hotspot.exe` in the outer folder (starts without a console window; `Hotspot.cmd` remains as a fallback). Optionally click **检查网络** (Check network) first. Confirm the hotspot name and password, click **开启热点** (Start hotspot), and approve the UAC prompt for the current Windows account.
 3. Click **显示入网二维码** (Show QR code) and scan it with a phone, or reveal the password and connect manually. Keep IP and DNS on automatic; set proxy to off/none unless the HTTP proxy option is enabled.
 
-To stop sharing, open `Hotspot.cmd` again and click **关闭热点** (Stop hotspot). Closing the window does not stop the hotspot.
+To stop sharing, open `XMUT-hotspot.exe` (or `Hotspot.cmd`) again and click **关闭热点** (Stop hotspot). Closing the window does not stop the hotspot.
 
 ## WinNAT conflicts and recovery
 
@@ -56,7 +57,7 @@ After a reboot Windows can report a numeric interface identifier for a temporary
 - An entry named exactly `DSHHotspot` uses the fixed name from v1.0.0. There is no matching v1.0.1 recovery record for that name. The app leaves it intact. Check with the owner before changing any shared network settings.
 - Other applications' NAT entries and entries with missing or mismatched ownership details are preserved. Avoid clearing all NAT entries. See the [WinNAT troubleshooting steps in Chinese](docs/performance.md#winnat).
 
-The revised v1.0.1 build uses a 10-character ASCII NAT name to avoid Windows error 122 on systems that reject long names. The recovery record retains the full session identifier. The elevated process stores a recovery record under `HKEY_LOCAL_MACHINE`. Normal shutdown attempts to restore changes immediately. After an interruption, check Internet Connection Sharing, adapter addresses and IPv4 forwarding separately.
+This build uses a 10-character ASCII NAT name to avoid Windows error 122 on systems that reject long names. The recovery record retains the full session identifier. The elevated process stores a recovery record under `HKEY_LOCAL_MACHINE`. Normal shutdown attempts to restore changes immediately. After an interruption, check Internet Connection Sharing, adapter addresses and IPv4 forwarding separately.
 
 See the [Chinese README](README.md), [iOS guide](docs/client-ios.md) and [Android guide](docs/client-android.md) for connection details.
 
@@ -67,6 +68,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 ```
 
 The offline checks require no administrator rights and do not start a hotspot or modify network settings. See [MAINTAINERS.md](https://github.com/Captain-oai/xmut-dorm-hotspot/blob/main/MAINTAINERS.md) for hardware and end-to-end acceptance steps.
+
+Rebuild the launcher after editing `win/Launcher.cs`:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-Launcher.ps1
+```
+
+`Build-StudentBundle.ps1` places `XMUT-hotspot.exe` at the root of the Windows bundle and the runtime files under `PPPoE-Hotspot/`.
 
 ## License
 
