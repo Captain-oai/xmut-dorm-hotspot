@@ -78,8 +78,12 @@ function Invoke-SharingSession($Link, $Options) {
         $script:Step = 'DnsConfig'
         [string[]]$servers = @(Get-HotspotResolvers $Link $Options.Dns)
         $mtu = Get-HotspotMtu $Link.Mtu
+        $script:Step = 'Dhcp'
+        [DshDhcp]::CheckLeaseFile($script:AppHome)
         $script:Step = 'Adapter'
-        if (@(Get-ActiveWfd).Count) { throw '已有 Wi-Fi Direct 网卡在运行。请先关闭旧版热点、系统移动热点或无线投屏。' }
+        $active = @(Get-ActiveWfd)
+        if ($active.Count -gt 1) { throw '多块无线虚拟网卡正在使用，无法确认热点归属。请检查其他热点或投屏。' }
+        if ($active.Count) { throw '已有 Wi-Fi Direct 网卡在运行。请先关闭旧版热点、系统移动热点或无线投屏。' }
         $script:Step = 'WiFiDirect'
         Set-HostStatus 'Starting' '正在启动 Wi-Fi 热点…'
         $since = Get-Date
@@ -101,9 +105,21 @@ function Invoke-SharingSession($Link, $Options) {
         $script:Step = 'Route'
         $verify = Get-HotspotUplink $Link.Name
         if ($verify.Index -ne $Link.Index -or $verify.Address -ne $Link.Address) { throw '启动过程中宽带已变化，请重试。' }
+        # The card may have gone away during settling or route verification.
+        # Never configure another adapter that inherited its interface index.
+        $script:Step = 'Adapter'
+        $currentCards = @(Get-ActiveWfd)
+        if ($currentCards.Count -gt 1) { throw '多块无线虚拟网卡同时启用，无法确认热点归属。' }
+        if (!$card.InterfaceGuid) { throw '无法核对无线网卡身份，请检查驱动后重试。' }
+        if ($currentCards.Count -ne 1 -or $currentCards[0].InterfaceGuid -ne $card.InterfaceGuid -or
+            $currentCards[0].ifIndex -ne $card.ifIndex -or $publisher.Status -ne 'Started') {
+            throw '无线网卡已变化或已断开，未配置网络。请重新开启热点。'
+        }
         $script:Step = 'Network'
         Set-HostStatus 'Starting' '正在配置地址、共享网络和防火墙…'
         $network = New-HotspotNetworkState -HotspotIndex $card.ifIndex -UpstreamIndex $Link.Index
+        $network.HotspotGuid = $card.InterfaceGuid
+        $network.UpstreamAlias = $verify.Name
         $approval = @{}
         if ($UiConsent) {
             $expectedUplink = $Link
@@ -114,7 +130,7 @@ function Invoke-SharingSession($Link, $Options) {
         if ($Options.DnsRelay) {
             $script:Step = 'DnsRelay'
             $startedDns = $true
-            [DshDnsFwd]::Start($gateway, $servers[0])
+            [DshDnsFwd]::Start($gateway, [string[]]$servers)
             $servers = @($gateway)
         }
         if ($Options.Proxy) {
@@ -132,8 +148,18 @@ function Invoke-SharingSession($Link, $Options) {
         while (!(Test-HostStop)) {
             $now = [DateTime]::UtcNow
             if ($publisher.Status -ne 'Started') { throw '无线网卡已停止热点，请检查 Wi-Fi 开关和驱动。' }
-            if (![DshDhcp]::IsRunning -or ($startedDns -and ![DshDnsFwd]::IsRunning) -or ($startedProxy -and ![DshProxy]::IsRunning)) {
-                throw '地址分配或可选服务已退出，请检查端口占用后重试。'
+            if (![DshDhcp]::IsRunning) {
+                $script:Step = 'Dhcp'
+                if ([DshDhcp]::LastError -like 'lease-*') { throw '无法保存地址记录，已停止共享。请检查磁盘空间和文件权限后重试。' }
+                throw '热点地址分配服务已退出。请检查无线网卡和端口占用后重试。'
+            }
+            if ($startedDns -and ![DshDnsFwd]::IsRunning) {
+                $script:Step = 'DnsRelay'
+                throw '本机 DNS 转发已退出。请关闭该选项后重新开启热点。'
+            }
+            if ($startedProxy -and ![DshProxy]::IsRunning) {
+                $script:Step = 'Proxy'
+                throw 'HTTP 代理已退出。请关闭该选项并取消手机上的手动代理后重试。'
             }
             if ($now -ge $nextCheck) {
                 try { $current = Get-HotspotUplink $Link.Name }
@@ -142,6 +168,8 @@ function Invoke-SharingSession($Link, $Options) {
                 $nextCheck = $now.AddSeconds(4)
             }
             if ($now -ge $nextNetworkCheck) {
+                try { $sameAdapter = Test-HotspotAdapter $network -RequireUp } catch { $sameAdapter = $false }
+                if (!$sameAdapter) { throw '无法确认原无线网卡仍在运行，已停止共享。请检查网卡后重试。' }
                 $address = @(Get-NetIPAddress -InterfaceIndex $card.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
                     Where-Object { $_.IPAddress -eq $gateway -and $_.PrefixLength -eq 24 -and $_.AddressState -eq 'Preferred' })
                 $nat = Get-NetNat -Name $network.NatName -ErrorAction SilentlyContinue
@@ -163,7 +191,17 @@ function Invoke-SharingSession($Link, $Options) {
         # Capture the initiating failure before any cleanup can throw.
         $baseError = $_.Exception.GetBaseException()
         $primary = $baseError.Message
-        if ($script:Step -eq 'Network' -and $network -and $network.FailedOperation -in @('WinNAT','SharedAccess')) {
+        if ($script:Step -eq 'Dhcp') {
+            switch ($primary) {
+                'lease-invalid' { $primary = '热点地址记录损坏，已保留原文件。请联系维护者核对，避免重复分配地址。' }
+                'lease-unavailable' { $primary = '暂时无法读取地址记录。请检查文件占用和权限，稍后重试。' }
+                'lease-empty-recent' { $primary = '地址记录为空，无法确认旧地址是否仍在使用。请在文件最后更新一小时后重试，勿清空记录。' }
+            }
+            if ($baseError -is [Net.Sockets.SocketException]) {
+                $script:FailureCode = '0x{0:X8}' -f $baseError.ErrorCode
+                $primary = "热点地址分配服务启动失败（$script:FailureCode）。请检查网卡和端口占用后重试。"
+            }
+        } elseif ($script:Step -eq 'Network' -and $network -and $network.FailedOperation -in @('WinNAT','SharedAccess')) {
             $script:Step = $network.FailedOperation
             $script:FailureCode = $network.FailureCode
         } elseif ($script:Step -eq 'WiFiDirect') {
@@ -200,7 +238,7 @@ function Invoke-SharingSession($Link, $Options) {
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (!(New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw '请从 Hotspot.cmd 启动并允许管理员权限。'
+    throw '请双击 XMUT-hotspot.exe，点击“开启热点”并允许管理员权限。'
 }
 if ($OwnerSid -and $OwnerSid -ne $script:AppSid) { throw '请用当前 Windows 账户授权，不能切换为其他账户。' }
 $mutex = [Threading.Mutex]::new($false, $script:AppMutex)
@@ -216,7 +254,7 @@ try {
     if ($HoldSeconds) { $script:Deadline = [DateTime]::UtcNow.AddSeconds($HoldSeconds) }
     Set-HostStatus 'Starting' '正在检查热点配置…'
     if (!$RecoverOnly) {
-        if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 Hotspot.cmd 设置热点。' }
+        if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 XMUT-hotspot.exe 设置热点。' }
         $settings = Get-HotspotSettings
     }
     $script:Step = 'Recovery'

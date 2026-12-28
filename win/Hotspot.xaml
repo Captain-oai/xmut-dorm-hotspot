@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="宽带热点  ·  PPPoE Hotspot v1.0.2" Width="480" MinWidth="430" SizeToContent="Height"
+ Title="宽带热点  ·  PPPoE Hotspot v1.0.3" Width="480" MinWidth="430" SizeToContent="Height"
  WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize"
  FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="14" Background="#F3F6F9" Foreground="#142C40"
  UseLayoutRounding="True">
@@ -75,8 +75,8 @@
        <CheckBox Name="PauseIcs" Content="始终允许临时暂停系统共享"/>
        <TextBlock Text="可能中断其他设备的共享。留空时遇到冲突会先询问。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
        <CheckBox Name="DnsRelay" Content="使用本机 DNS 转发（可选）"/>
-       <CheckBox Name="Proxy" Content="启用 HTTP 代理（抗检测用，可选）"/>
-       <TextBlock Text="让手机的 HTTP(S) 请求经电脑发出，降低被上游识别为共享热点的风险。手机需手动把代理设为 192.168.137.1:8080（iOS/Android 步骤见“连接指南”）。只对走系统代理的请求生效；不加速、不解密 HTTPS、无认证。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
+       <CheckBox Name="Proxy" Content="启用 HTTP 代理（可选）"/>
+       <TextBlock Text="日常上网无需开启。启用后需在手机上手动设置 192.168.137.1:8080，步骤见“连接指南”。仅对使用系统代理的请求生效，不解密 HTTPS。同一热点的设备均可使用。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
       </StackPanel>
      </Expander>
     </StackPanel>
@@ -86,7 +86,7 @@
    <Button Name="JoinQr" Margin="0,9,0,0" Height="39" Content="显示入网二维码" Visibility="Collapsed"/>
    <DockPanel Margin="0,12,0,0">
     <Button Name="Help" Content="连接指南" DockPanel.Dock="Right" FontSize="13" MinHeight="30"/>
-    <Button Name="Check" Content="检查网络" DockPanel.Dock="Right" FontSize="13" MinHeight="30" Margin="0,0,7,0" ToolTip="只读检查上次共享、Wi-Fi、拨号、出口和 DNS。需要管理员权限的项目会在开启时复核。"/>
+    <Button Name="Check" Content="检查网络" DockPanel.Dock="Right" FontSize="13" MinHeight="30" Margin="0,0,7,0" ToolTip="只读检查无线网卡、宽带、共享和端口占用。能否发出热点要在开启时验证。"/>
     <TextBlock FontSize="12" Foreground="#52697C" VerticalAlignment="Center" TextWrapping="Wrap" Text="仅在获准的网络使用。关窗后继续共享。"/>
    </DockPanel>
   </StackPanel>

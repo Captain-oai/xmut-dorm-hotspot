@@ -26,6 +26,15 @@ try {
     if ([IO.File]::ReadAllText($path).Contains($config.Password)) { throw 'Unencrypted password in config' }
     $copy = Get-HotspotSettings
     if ($copy.Ssid -ne $config.Ssid -or $copy.Password -cne $config.Password -or !$copy.Proxy -or $copy.Dns -ne $config.Dns) { throw 'Settings round trip failed' }
+    # A reader can hold the target open without sharing delete permission.
+    # Force Replace to fail, then check for a preserved target and no temp file.
+    $reader = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+    $failed = $false
+    try { Write-HotspotJson 'config.json' @{Test='blocked'} }
+    catch [IO.IOException] { $failed = $true }
+    finally { $reader.Dispose() }
+    if (!$failed -or (Get-HotspotSettings).Password -cne $config.Password -or
+        @(Get-ChildItem -LiteralPath $script:AppHome -Filter '*.tmp').Count) { throw 'Failed replace leaked state' }
     $id = [Guid]::NewGuid().ToString('N')
     function Read-HotspotJson([string]$Name) {
         if ($Name -eq 'state.json') { return [pscustomobject]@{Session=$id; Phase='Running'; Message='fixture'} }

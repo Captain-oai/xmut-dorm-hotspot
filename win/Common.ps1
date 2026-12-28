@@ -16,18 +16,30 @@ function New-HotspotPassword {
 function Write-HotspotJson([string]$Name, $Value) {
     [void][IO.Directory]::CreateDirectory($script:AppHome)
     $dest = Join-Path $script:AppHome $Name
-    $temp = $dest + '.' + $PID + '.tmp'
+    $temp = $dest + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     $json = ConvertTo-Json -InputObject $Value -Depth 4 -Compress
-    [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($true))
-    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    $published = $false
+    try {
         try {
-            if ([IO.File]::Exists($dest)) {
-                [IO.File]::Replace($temp, $dest, [System.Management.Automation.Language.NullString]::Value)
-            } else { [IO.File]::Move($temp, $dest) }
-            return
-        } catch [IO.IOException] {
-            if ($attempt -eq 3) { throw }
-            Start-Sleep -Milliseconds 80
+            $bytes = [Text.Encoding]::UTF8.GetBytes([char]0xFEFF + $json)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        for ($attempt = 0; $attempt -lt 4; $attempt++) {
+            try {
+                if ([IO.File]::Exists($dest)) {
+                    [IO.File]::Replace($temp, $dest, [System.Management.Automation.Language.NullString]::Value)
+                } else { [IO.File]::Move($temp, $dest) }
+                $published = $true
+                return
+            } catch [IO.IOException] {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Milliseconds 80
+            }
+        }
+    } finally {
+        if (!$published) {
+            try { [IO.File]::Delete($temp) } catch { Write-Warning '本次临时状态文件未能清理。' }
         }
     }
 }

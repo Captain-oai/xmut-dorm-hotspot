@@ -12,7 +12,7 @@ foreach ($path in @((Join-Path $base 'win'), $PSScriptRoot)) {
         if ($errors.Count) { throw ($file.Name + ': ' + $errors[0].Message) }
     }
 }
-foreach ($name in 'Settings','RasBroadband','Upstream','WifiRadio','Wireless','Dhcp','NetAux','NetworkState','Recovery','RecoveryRules','Session','WifiQr') {
+foreach ($name in 'Settings','RasBroadband','Upstream','WifiRadio','Wireless','Preflight','Publisher','Dhcp','NetAux','NetworkState','Recovery','RecoveryRules','Session','Launcher','WifiQr') {
     $extra = @()
     if ($name -eq 'WifiQr' -and !$DecodeQr) { $extra = @('-SkipDecode') }
     & $shell -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Test-$name.ps1") @extra

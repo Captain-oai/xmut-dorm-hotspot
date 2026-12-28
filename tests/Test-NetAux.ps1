@@ -1,4 +1,4 @@
-# Offline. No listeners, lookups, test traffic or system changes.
+# Offline. Only temporary loopback sockets on OS-assigned ports. No external lookups.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\win\NetAux.cs') -Raw
 $tests = @"
@@ -40,6 +40,188 @@ public static class NetAuxTests
         int port;
         Uri uri;
         return DshProxy.Target(method, text, out host, out port, out uri);
+    }
+
+    static UdpClient LocalDns()
+    {
+        var u = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        u.Client.ReceiveTimeout = 4000;
+        return u;
+    }
+
+    static void Respond(UdpClient udp, byte[] answer)
+    {
+        var client = new IPEndPoint(IPAddress.Any, 0);
+        byte[] question = udp.Receive(ref client);
+        Check(BitConverter.ToString(question) == BitConverter.ToString(query), "original query forwarded");
+        if (answer != null) udp.Send(answer, answer.Length, client);
+    }
+
+    static Task<byte[]> Resolve(UdpClient primary, UdpClient backup, int budget, CancellationToken cancel)
+    {
+        string key;
+        int end = DshDnsCache.Question(query, out key);
+        var endpoints = new List<IPEndPoint> { (IPEndPoint)primary.Client.LocalEndPoint };
+        if (backup != null) endpoints.Add((IPEndPoint)backup.Client.LocalEndPoint);
+        return DshDnsFwd.Resolve(endpoints.ToArray(), query, end, key, new DshDnsCache(), cancel, budget);
+    }
+
+    static void DnsSessions()
+    {
+        using (var primary = LocalDns())
+        using (var backup = LocalDns())
+        using (var cancel = new CancellationTokenSource())
+        {
+            var result = Resolve(primary, backup, 3000, cancel.Token);
+            Respond(primary, Reply());
+            Check(result.Result[7] == 1 && backup.Available == 0, "primary alone on success");
+            byte[] negative = (byte[])query.Clone();
+            negative[2] = 129; negative[3] = 131;
+            result = Resolve(primary, backup, 3000, cancel.Token);
+            Respond(primary, negative);
+            Check(result.Result[3] == 131 && backup.Available == 0, "NXDOMAIN is authoritative");
+            byte[] truncated = (byte[])negative.Clone(); truncated[2] |= 2; truncated[3] = 130;
+            result = Resolve(primary, backup, 3000, cancel.Token);
+            Respond(primary, truncated);
+            Check(result.Result[2] == truncated[2] && backup.Available == 0, "preserve TC without failover");
+            var invalid = Reply(); invalid[0]++;
+            byte[] failed = (byte[])negative.Clone(); failed[3] = 130;
+            byte[] refused = (byte[])negative.Clone(); refused[3] = 133;
+            foreach (var failure in new byte[][] { invalid, failed, refused, null })
+            {
+                result = Resolve(primary, backup, 1500, cancel.Token);
+                Respond(primary, failure);
+                Respond(backup, Reply());
+                Check(result.Result[7] == 1, "validated fallback after primary failure");
+            }
+            result = Resolve(primary, null, 1500, cancel.Token);
+            Respond(primary, failed);
+            Check(result.Result[3] == 130, "one configured server, no implicit alternative");
+            var watch = Stopwatch.StartNew();
+            result = Resolve(primary, backup, 500, cancel.Token);
+            Respond(primary, null);
+            Respond(backup, null);
+            Check(result.Result == null && watch.ElapsedMilliseconds < 1300, "shared timeout budget");
+            result = Resolve(primary, backup, 3000, cancel.Token);
+            Respond(primary, null);
+            cancel.Cancel();
+            Check(result.Wait(1200) && result.Result == null && backup.Available == 0, "stop cancels retry");
+        }
+    }
+    static void InvalidRequest(string fields)
+    {
+        using (var stream = new MemoryStream(Encoding.ASCII.GetBytes(
+            "POST http://example.org/path HTTP/1.1\r\nHost: example.org\r\n" + fields + "\r\n")))
+        {
+            try { DshProxy.ReadRequest(stream).GetAwaiter().GetResult(); }
+            catch (InvalidDataException) { checks++; return; }
+            catch (NotSupportedException) { checks++; return; }
+            throw new Exception("Ambiguous HTTP request accepted");
+        }
+    }
+    static TcpClient LocalClient(TcpListener listener)
+    {
+        return new TcpClient(IPAddress.Loopback.ToString(), ((IPEndPoint)listener.LocalEndpoint).Port)
+            { ReceiveTimeout = 4000, SendTimeout = 4000 };
+    }
+    static void Write(TcpClient socket, string value)
+    {
+        byte[] b = Encoding.ASCII.GetBytes(value);
+        socket.GetStream().Write(b, 0, b.Length);
+    }
+    static string ReadToEof(TcpClient socket)
+    {
+        var buffer = new byte[4096];
+        var text = new StringBuilder();
+        for (int n; (n = socket.Client.Receive(buffer)) > 0; )
+            text.Append(Encoding.ASCII.GetString(buffer, 0, n));
+        return text.ToString();
+    }
+
+    static void ProxySessions()
+    {
+        InvalidRequest("Content-Length: 0\r\nContent-Length: 1\r\n");
+        InvalidRequest("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n");
+        InvalidRequest("Content-Length: +7\r\n");
+        InvalidRequest("Host: other.example\r\n");
+        InvalidRequest("Host : other.example\r\n");
+        InvalidRequest("X-Old: value\r\n continuation\r\n");
+        InvalidRequest("X-Old: one\nX-New: two\r\n");
+        InvalidRequest("Upgrade: websocket\r\n");
+        InvalidRequest("Transfer-Encoding: unknown\r\n");
+        InvalidRequest("Transfer-Encoding: chunked\r\n");
+
+        var local = new TcpListener(IPAddress.Loopback, 0);
+        local.Start();
+        try
+        {
+            // Exercise the actual parser and both pumps without relaxing the
+            // production address checks or resolving even a test hostname.
+            for (int mode = 0; mode < 5; mode++)
+            using (var phone = LocalClient(local))
+            using (var ingress = local.AcceptTcpClient())
+            using (var egress = LocalClient(local))
+            using (var origin = local.AcceptTcpClient())
+            {
+                origin.ReceiveTimeout = origin.SendTimeout = 4000;
+                var session = new DshProxy.Session(ingress, egress);
+                try
+                {
+                    string more = "GET http://other.example/ HTTP/1.1\r\nHost: other.example\r\n\r\n";
+                    string open = "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n";
+                    string post = "POST http://example.org/a?b HTTP/1.1\r\nHost: wrong.example\r\n" +
+                        "Connection: keep-alive, X-Private\r\nX-Private: hidden\r\nProxy-Authorization: hidden\r\n" +
+                        "Content-Length: 4\r\n\r\n";
+                    var read = DshProxy.ReadRequest(ingress.GetStream());
+                    string get = "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n\r\n";
+                    if (mode == 4) Write(phone, get + more);
+                    else Write(phone, mode == 0 ? post + "body" + more : mode == 1 ? post + "b" : open + "abc");
+                    Check(read.Wait(4000), "request read time");
+                    var request = read.Result;
+                    Check(request.Host == "example.org" && request.Port == (mode == 2 || mode == 3 ? 443 : 80), "target from request URI");
+                    var pumping = session.Relay(request);
+                    if (mode == 1) Write(phone, "ody" + more);
+                    string response = new string('R', 48000);
+                    string ok = "HTTP/1.1 200 Connection Established\r\n\r\n";
+                    if (mode == 3)
+                    {
+                        Write(origin, response);
+                        origin.Client.Shutdown(SocketShutdown.Send);
+                        Check(ReadToEof(phone) == ok + response, "CONNECT download closes first");
+                        Write(phone, "def");
+                        phone.Client.Shutdown(SocketShutdown.Send);
+                        Check(ReadToEof(origin) == "abcdef", "last upload after download EOF");
+                    }
+                    else
+                    {
+                        if (mode == 2) phone.Client.Shutdown(SocketShutdown.Send);
+                        string upstream = ReadToEof(origin);
+                        if (mode == 4)
+                        {
+                            Check(upstream == "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n",
+                                "pipelined bytes are never a GET body");
+                            response = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                        }
+                        else if (mode < 2)
+                        {
+                            Check(upstream.StartsWith("POST /a?b HTTP/1.1\r\nHost: example.org\r\n") &&
+                                upstream.Contains("Connection: close\r\n") && upstream.EndsWith("\r\n\r\nbody"),
+                                "one framed HTTP request");
+                            Check(!upstream.Contains("hidden") && !upstream.Contains("other.example") &&
+                                !upstream.Contains("wrong.example"), "no hop-by-hop data or second request");
+                            response = "HTTP/1.1 200 OK\r\nContent-Length: 48000\r\n\r\n" + response;
+                        }
+                        else Check(upstream == "abc", "CONNECT sends buffered bytes");
+                        Write(origin, response);
+                        origin.Client.Shutdown(SocketShutdown.Send);
+                        Check(ReadToEof(phone) == (mode == 2 ? ok : "") + response, "complete response after upload EOF");
+                    }
+                    Check(pumping.Wait(4000), "both pumps finish");
+                }
+                finally { session.Close(); }
+            }
+        }
+        finally { local.Stop(); }
     }
     public static string Run()
     {
@@ -124,6 +306,8 @@ public static class NetAuxTests
         Check(!Target("GET", "file:///data") && !Target("GET", "http://example.org:25/") &&
               !Target("CONNECT", "example.org:22") && !Target("CONNECT", "127.0.0.1:443") &&
               !Target("CONNECT", "localhost:443") && !Target("GET", "http://127.1/"), "blocked targets");
+        DnsSessions();
+        ProxySessions();
         DshDnsFwd.Stop(); DshProxy.Stop();
         Check(!DshProxy.IsRunning && !DshDnsFwd.IsRunning, "idempotent stop");
         return "NetAux offline checks passed: " + checks;

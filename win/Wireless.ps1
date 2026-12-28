@@ -6,9 +6,8 @@ function Get-HotspotRadioState {
     return [WifiRadio]::GetState()
 }
 
-function Assert-HotspotRadio {
+function Assert-HotspotRadio([string]$State = (Get-HotspotRadioState)) {
     # A disconnected Wi-Fi connection can still have a usable radio.
-    $state = Get-HotspotRadioState
     switch ($state) {
         'SoftwareOff' { throw '电脑 Wi-Fi 开关已关闭。请关闭飞行模式，打开 Wi-Fi 后重试。不需要连接其他无线网络。' }
         'HardwareOff' { throw '无线网卡的硬件开关已关闭。请检查机身无线开关或键盘无线快捷键，再打开 Wi-Fi。' }

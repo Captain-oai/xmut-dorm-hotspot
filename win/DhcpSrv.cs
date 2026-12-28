@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 
 // Directly connected Ethernet/Wi-Fi clients only. No relay, PXE or other subnets.
@@ -20,9 +21,21 @@ public static class DshDhcp
         get { lock (Lifecycle) return _worker != null && _worker.Running; }
     }
 
+    public static string LastError
+    {
+        get { lock (Lifecycle) return _worker == null ? "" : _worker.State.Error; }
+    }
+
     public static string Stats()
     {
         lock (Lifecycle) return _worker == null ? "DHCP stopped" : _worker.State.Stats();
+    }
+
+    // Fail before starting a publisher or pausing sharing. Start reads the
+    // file again because it can change while Windows brings up the adapter.
+    public static void CheckLeaseFile(string dir)
+    {
+        new Protocol(dir, DateTime.UtcNow);
     }
 
     public static void Start(string dir, int interfaceIndex, int mtu, string[] dnsServers)
@@ -46,6 +59,51 @@ public static class DshDhcp
             if (_worker == null) return;
             _worker.Stop();
             _worker = null;
+        }
+    }
+
+    // A lost datagram can be retried by the client. A broken socket cannot.
+    // Keep receive and transmit health separate: requests may still arrive on
+    // the wildcard socket after the sending interface goes down.
+    internal sealed class DatagramGuard
+    {
+        private readonly Protocol state;
+        private int failures;
+
+        internal DatagramGuard(Protocol state) { this.state = state; }
+
+        internal void Success() { failures = 0; }
+
+        internal bool Recover(SocketException ex)
+        {
+            switch (ex.SocketErrorCode)
+            {
+                case SocketError.ConnectionReset: // delayed UDP ICMP errors
+                case SocketError.ConnectionRefused:
+                case SocketError.HostUnreachable:
+                case SocketError.HostDown:
+                case SocketError.MessageSize:
+                    break; // a single unreachable client cannot take down the service
+                case SocketError.TimedOut:
+                case SocketError.WouldBlock:
+                case SocketError.Interrupted:
+                case SocketError.NetworkReset:
+                case SocketError.NetworkDown:
+                case SocketError.NetworkUnreachable:
+                case SocketError.AddressNotAvailable:
+                case SocketError.NoBufferSpaceAvailable:
+                    if (++failures >= 8) return false;
+                    break;
+                default: return false;
+            }
+            Interlocked.Increment(ref state.TransientErrors);
+            return true;
+        }
+
+        internal void Send(Func<byte[], EndPoint, int> send, byte[] packet, EndPoint target)
+        {
+            try { send(packet, target); Success(); }
+            catch (SocketException ex) { if (!Recover(ex)) throw; }
         }
     }
 
@@ -103,6 +161,8 @@ public static class DshDhcp
         {
             var buffer = new byte[65535];
             var ready = new List<Socket>(2);
+            var input = new DatagramGuard(State);
+            var output = new DatagramGuard(State);
             try
             {
                 while (Running)
@@ -110,7 +170,13 @@ public static class DshDhcp
                     ready.Clear();
                     ready.Add(_any);
                     ready.Add(_local);
-                    Socket.Select(ready, null, null, 500000);
+                    try { Socket.Select(ready, null, null, 500000); }
+                    catch (SocketException ex)
+                    {
+                        if (!input.Recover(ex)) throw;
+                        Thread.Sleep(100);
+                        continue;
+                    }
                     foreach (var socket in ready)
                     {
                         if (!Running) break;
@@ -121,25 +187,26 @@ public static class DshDhcp
                         try
                         {
                             count = socket.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref remote, out info);
+                            input.Success();
                         }
                         catch (SocketException ex)
                         {
-                            // A previous UDP reply can produce a delayed ICMP port-unreachable.
-                            if (ex.SocketErrorCode == SocketError.ConnectionReset) continue;
-                            throw;
+                            if (!input.Recover(ex)) throw;
+                            if (ex.SocketErrorCode != SocketError.ConnectionReset) Thread.Sleep(100);
+                            continue;
                         }
                         if ((flags & (SocketFlags.Truncated | SocketFlags.ControlDataTruncated)) != 0) continue;
                         IPEndPoint target;
                         byte[] reply = State.Process(buffer, count, info.Interface, info.Address,
                             (IPEndPoint)remote, DateTime.UtcNow, out target);
-                        if (reply != null && Running) _local.SendTo(reply, target);
+                        if (reply != null && Running) output.Send(_local.SendTo, reply, target);
                     }
                 }
             }
             catch (Exception ex)
             {
-                if (Running) State.Error = ex is SocketException
-                    ? ((SocketException)ex).SocketErrorCode.ToString() : ex.GetType().Name;
+                if (Running && !(ex is IOException && State.Error.StartsWith("lease-", StringComparison.Ordinal)))
+                    State.Error = ex is SocketException ? ((SocketException)ex).SocketErrorCode.ToString() : ex.GetType().Name;
             }
             finally
             {
@@ -161,6 +228,8 @@ public static class DshDhcp
         private readonly object _gate = new object();
         private readonly Slot[] _pool = new Slot[Last + 1];
         private long _requests, _offers, _acks, _naks;
+        internal long TransientErrors;
+        private int _writeFailures;
         internal volatile string Error = "";
 
         private sealed class Slot
@@ -171,7 +240,13 @@ public static class DshDhcp
             internal bool Conflict { get { return Key == null; } }
         }
 
-        internal Protocol(string dir, int index, int mtu, string[] dns, DateTime now)
+        internal Protocol(string dir, DateTime now)
+        {
+            _file = Path.Combine(dir, "leases.txt");
+            Load(now);
+        }
+
+        internal Protocol(string dir, int index, int mtu, string[] dns, DateTime now) : this(dir, now)
         {
             if (index <= 0) throw new ArgumentOutOfRangeException("index");
             if (mtu != 0 && (mtu < 576 || mtu > 1500)) throw new ArgumentOutOfRangeException("mtu");
@@ -189,8 +264,6 @@ public static class DshDhcp
                     throw new ArgumentException("Invalid IPv4 DNS server.");
                 ip.GetAddressBytes().CopyTo(_dns, 4 * i);
             }
-            _file = Path.Combine(dir, "leases.txt");
-            Load(now);
         }
 
         internal string Stats()
@@ -207,36 +280,83 @@ public static class DshDhcp
                     else if (slot.Confirmed) leased++;
                     else pending++;
                 }
-                return String.Format("leases={0} pending={1} conflicts={2} requests={3} offers={4} acks={5} naks={6} err={7}",
-                    leased, pending, conflicts, _requests, _offers, _acks, _naks, Error);
+                return String.Format("leases={0} pending={1} conflicts={2} requests={3} offers={4} acks={5} naks={6} err={7} transient={8}",
+                    leased, pending, conflicts, _requests, _offers, _acks, _naks, Error, Interlocked.Read(ref TransientErrors));
             }
+        }
+
+        private static string Checksum(string body)
+        {
+            using (var sha = SHA256.Create())
+                return "#v1 " + BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(body))).Replace("-", "");
         }
 
         private void Load(DateTime now)
         {
-            if (!File.Exists(_file)) return;
+            // File.Exists also returns false for access errors. Only a genuinely
+            // missing snapshot permits starting with a new pool.
+            string body;
+            try
+            {
+                using (var stream = new FileStream(_file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var reader = new StreamReader(stream, Encoding.ASCII, false))
+                {
+                    if (stream.Length > 32768) throw new InvalidOperationException("lease-invalid");
+                    // A recent zero-byte file may be a torn write or the last
+                    // release from v1.0.2. Never guess while a lease can be live.
+                    if (stream.Length == 0)
+                    {
+                        DateTime written = File.GetLastWriteTimeUtc(_file);
+                        if (written <= DateTime.FromFileTimeUtc(0) || written > now.AddSeconds(-LeaseSeconds))
+                            throw new InvalidOperationException("lease-empty-recent");
+                        return;
+                    }
+                    body = reader.ReadToEnd();
+                }
+            }
+            catch (FileNotFoundException) { return; }
+            catch (IOException) { throw new InvalidOperationException("lease-unavailable"); }
+            catch (UnauthorizedAccessException) { throw new InvalidOperationException("lease-unavailable"); }
+
+            // v1.0.2 wrote plain records (zero bytes after the last release).
+            // New snapshots have a checksum so even valid-looking changes fail closed.
+            // Both writers terminate every record. A torn legacy timestamp can
+            // otherwise parse as a much smaller, apparently expired tick count.
+            if (body.Length > 0 && !body.EndsWith("\n", StringComparison.Ordinal))
+                throw new InvalidOperationException("lease-invalid");
+            if (body.StartsWith("#v1 ", StringComparison.Ordinal))
+            {
+                int split = body.IndexOf('\n');
+                if (split < 0 || body.Substring(0, split).TrimEnd('\r') != Checksum(body.Substring(split + 1)))
+                    throw new InvalidOperationException("lease-invalid");
+                body = body.Substring(split + 1);
+            }
             var keys = new HashSet<string>();
-            foreach (string line in File.ReadLines(_file))
+            using (var reader = new StringReader(body))
+            for (string line; (line = reader.ReadLine()) != null; )
             {
                 string[] fields = line.Split(' ');
                 int host;
                 long ticks;
-                // No trustworthy expiration exists for legacy MAC/IP-only records.
                 // "-" marks a temporarily unavailable address with no owner.
+                fields[0] = fields[0].ToUpperInvariant();
                 bool conflict = fields[0] == "-";
                 if (fields.Length != 3 ||
                     !Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out host) ||
-                    host < First || host > Last || _pool[host] != null ||
+                    host < First || host > Last ||
                     !Int64.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out ticks) ||
-                    ticks <= now.Ticks || ticks > now.AddSeconds(conflict ? ConflictSeconds : LeaseSeconds).Ticks) continue;
-                if (!conflict && (fields[0].Length != 64 ||
-                    !Array.TrueForAll(fields[0].ToCharArray(), Uri.IsHexDigit) || !keys.Add(fields[0]))) continue;
+                    ticks <= 0 || ticks > now.AddSeconds(conflict ? ConflictSeconds : LeaseSeconds).Ticks ||
+                    (!conflict && (fields[0].Length != 64 || !Array.TrueForAll(fields[0].ToCharArray(), Uri.IsHexDigit))))
+                    throw new InvalidOperationException("lease-invalid");
+                if (ticks <= now.Ticks) continue;
+                if (_pool[host] != null || (!conflict && !keys.Add(fields[0])))
+                    throw new InvalidOperationException("lease-invalid");
                 _pool[host] = new Slot { Key = conflict ? null : fields[0], Confirmed = !conflict,
                     Expires = new DateTime(ticks, DateTimeKind.Utc) };
             }
         }
 
-        private void Save(DateTime now)
+        private bool Save(DateTime now)
         {
             // Never leave a partially written snapshot on power loss. No MACs or
             // client identifiers are written verbatim. Offers stay in memory.
@@ -244,20 +364,27 @@ public static class DshDhcp
             bool created = false;
             try
             {
+                var records = new StringBuilder();
+                for (int i = First; i <= Last; i++)
+                {
+                    Slot s = _pool[i];
+                    if (s != null && (s.Confirmed || s.Conflict) && s.Expires > now)
+                        records.AppendFormat(CultureInfo.InvariantCulture, "{0} {1} {2}\r\n", s.Key ?? "-", i, s.Expires.Ticks);
+                }
+                string body = records.ToString();
+                byte[] snapshot = Encoding.ASCII.GetBytes(Checksum(body) + "\r\n" + body);
                 using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(stream, System.Text.Encoding.ASCII))
                 {
                     created = true;
-                    for (int i = First; i <= Last; i++)
-                    {
-                        Slot s = _pool[i];
-                        if (s != null && (s.Confirmed || s.Conflict) && s.Expires > now)
-                            writer.WriteLine(String.Format(CultureInfo.InvariantCulture, "{0} {1} {2}", s.Key ?? "-", i, s.Expires.Ticks));
-                    }
+                    stream.Write(snapshot, 0, snapshot.Length);
+                    stream.Flush(true);
                 }
                 if (File.Exists(_file)) File.Replace(tmp, _file, null);
                 else File.Move(tmp, _file);
                 created = false;
+                Error = "";
+                _writeFailures = 0;
+                return true;
             }
             catch (IOException) { Error = "lease-write-failed"; }
             catch (UnauthorizedAccessException) { Error = "lease-write-denied"; }
@@ -270,6 +397,8 @@ public static class DshDhcp
                     catch (UnauthorizedAccessException) { Error = "lease-temp-cleanup-denied"; }
                 }
             }
+            if (++_writeFailures >= 8) throw new IOException("lease-write-failed");
+            return false;
         }
 
         private static bool OnLink(IPAddress ip)
@@ -403,9 +532,14 @@ public static class DshDhcp
                 if (serverId == null && known == 0 && OnLink(requested ?? ci)) return null;
                 if (known == 0 || known != want || (configured && !_pool[known].Confirmed))
                     return Reply(p, clientId, 6, 0, Broadcast, out target);
-                _pool[known].Confirmed = true;
-                _pool[known].Expires = now.AddSeconds(LeaseSeconds);
-                Save(now);
+                // Do not grant a lease that would disappear on a quick restart.
+                Slot previous = _pool[known];
+                _pool[known] = new Slot { Key = key, Confirmed = true, Expires = now.AddSeconds(LeaseSeconds) };
+                if (!Save(now))
+                {
+                    _pool[known] = previous;
+                    return null;
+                }
                 return Reply(p, clientId, 5, known, configured ? ci : Broadcast, out target);
             }
         }

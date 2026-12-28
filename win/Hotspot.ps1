@@ -1,8 +1,14 @@
 ﻿#requires -Version 5.1
-param([switch]$CheckLayout, [string]$PreviewPath, [switch]$CheckNetwork)
+param([switch]$CheckLayout, [string]$PreviewPath, [switch]$CheckNetwork, [string]$LauncherReady)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+$panelGate = $null
 try {
+    . (Join-Path $PSScriptRoot 'PanelInstance.ps1')
+    if (!$CheckLayout -and !$CheckNetwork) {
+        $panelGate = Enter-HotspotPanel
+        if (!$panelGate) { return }
+    }
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
     . (Join-Path $PSScriptRoot 'Common.ps1')
     . (Join-Path $PSScriptRoot 'Wireless.ps1')
     $xaml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Hotspot.xaml'))
@@ -66,6 +72,7 @@ try {
             'Checking' { '检查中' }
             'Available' { $ui.Badge.Background = '#C2F3E1'; '宽带就绪' }
             'Recheck' { $ui.Badge.Background = '#FFE8B8'; '宽带已拨通' }
+            'Unverified' { $ui.Badge.Background = '#FFE8B8'; '待复查' }
             'Opening' { $ui.Toggle.Content = '正在启动…'; '授权中' }
             'Starting' { $ui.Toggle.Content = '取消启动'; '启动中' }
             'IcsConsent' { $ui.Toggle.Content = '取消启动'; $ui.Badge.Background = '#FFE8B8'; '等待确认' }
@@ -84,36 +91,23 @@ try {
         $runner = [PowerShell]::Create()
         try {
             $task = {
-                param($folder, $alias, $resolver)
+                param($folder, $alias, $resolver, $relay, $proxy)
                 $ErrorActionPreference = 'Stop'
-                $recovery = ''
                 try {
-                    . (Join-Path $folder 'Common.ps1')
-                    . (Join-Path $folder 'Wireless.ps1')
-                    . (Join-Path $folder 'NetworkState.ps1')
-                    . (Join-Path $folder 'RecoveryRules.ps1')
-                    . (Join-Path $folder 'Recovery.ps1')
-                    # Preview only. The elevated host rechecks ownership before restoring anything.
-                    $recovery = [string](Get-HotspotRecoveryHint)
-                    . (Join-Path $folder 'Upstream.ps1')
-                    Assert-HotspotRadio
-                    $link = Get-HotspotUplink $alias
-                    if (!$link.Ppp -or !$link.Address) { throw '请先完成校园认证并拨通宽带，再点击“检查网络”。' }
-                    $null = @(Get-HotspotResolvers $link $resolver)
-                    if ($recovery) {
-                        [pscustomobject]@{Phase='Recheck'; Message="「$($link.Name)」已拨通。$recovery"}
-                    } else {
-                        [pscustomobject]@{Phase='Available'; Message="「$($link.Name)」已拨通，路由和 DNS 配置检查通过。可以开启热点。"}
+                    foreach ($file in 'Common','Wireless','NetworkState','RecoveryRules','Recovery','Upstream','Preflight') {
+                        . (Join-Path $folder "$file.ps1")
                     }
+                    Get-HotspotPreflight -Alias $alias -Resolver $resolver -DnsRelay:$relay -Proxy:$proxy
                 } catch {
-                    $message = $_.Exception.Message
-                    if ($recovery) { $message += [Environment]::NewLine + $recovery }
-                    [pscustomobject]@{Phase='Error'; Message=$message}
+                    [pscustomobject]@{Phase='Error'; Message=$_.Exception.Message}
                 }
             }
+            $relay = [bool]$ui.DnsRelay.IsChecked
+            $proxy = [bool]$ui.Proxy.IsChecked
             $null = $runner.AddScript($task.ToString()).AddArgument($script:BinDir).AddArgument($ui.Uplink.Text.Trim()).AddArgument($ui.Dns.Text.Trim())
-            $script:probe = @{Runner=$runner; Handle=$runner.BeginInvoke(); Key=$script:lastStateKey; Alias=$ui.Uplink.Text; Dns=$ui.Dns.Text}
-            Show-Phase Checking '正在检查上次共享、Wi-Fi、拨号、路由和 DNS…'
+            $null = $runner.AddArgument($relay).AddArgument($proxy)
+            $script:probe = @{Runner=$runner; Handle=$runner.BeginInvoke(); Key=$script:lastStateKey; Alias=$ui.Uplink.Text; Dns=$ui.Dns.Text; Relay=$relay; Proxy=$proxy}
+            Show-Phase Checking '正在检查无线网卡、宽带、系统共享和端口占用…'
         } catch {
             $runner.Dispose()
             $script:probe = $null
@@ -126,7 +120,8 @@ try {
         try {
             $answer = $job.Runner.EndInvoke($job.Handle) | Select-Object -Last 1
             if ($script:busy -or $job.Key -ne $script:lastStateKey) { return }
-            if ($job.Alias -ne $ui.Uplink.Text -or $job.Dns -ne $ui.Dns.Text) {
+            if ($job.Alias -ne $ui.Uplink.Text -or $job.Dns -ne $ui.Dns.Text -or
+                $job.Relay -ne $ui.DnsRelay.IsChecked -or $job.Proxy -ne $ui.Proxy.IsChecked) {
                 Show-Phase Stopped '设置已经变化，可以重新检查网络。'
             } elseif ($answer.Phase) { Show-Phase $answer.Phase $answer.Message }
             else { Show-Phase Error '读取网络状态失败，请重新检查。' }
@@ -289,7 +284,7 @@ try {
             '2. 点击“开启热点”，用当前 Windows 账户允许管理员权限。若上次意外退出，程序会先核对共享设置，确认归属后尝试恢复。'
             '3. 如提示系统共享占用端口，确认没有其他设备依赖它，点“仅本次允许暂停系统共享（推荐）”。看到“已开启”后，点击“显示入网二维码”或手动输入密码。'
             '4. iPhone、iPad 和安卓设备使用自动获取 IP 和 DNS；没启用 HTTP 代理时，手机的代理选“关闭”或“无”。无需安装证书或关闭私人 DNS。'
-            '5. 若在高级设置启用了 HTTP 代理（抗检测用，让手机的 HTTP(S) 请求经电脑发出）：iPhone 设置→无线局域网→该热点的 ⓘ→配置代理→手动，服务器 192.168.137.1、端口 8080；Android 设置→WLAN→点该热点（或长按→修改网络）→高级选项→代理→手动，主机名 192.168.137.1、端口 8080。二维码不含代理信息。'
+            '5. 若在高级设置启用了 HTTP 代理，iPhone 在无线局域网中点该热点的 ⓘ，选择配置代理、手动。Android 在该热点的高级选项中选择代理、手动。服务器填 192.168.137.1，端口填 8080。二维码不含代理信息。'
             '6. 如果换过密码，先忽略该网络再连接。停止共享时重新打开本窗口，点击“关闭热点”。'
             '高级选项只在需要时开启。程序不会代替你进行校园认证或宽带拨号。'
         ) -join ([Environment]::NewLine + [Environment]::NewLine)
@@ -342,9 +337,9 @@ try {
         $ui.Reveal.IsChecked = $false
         Show-Phase Error (Get-HotspotWirelessFailure '0x80342002' '')
         if ($ui.WifiSettings.Visibility -ne 'Visible') { throw '无线设置入口显示失败' }
-        foreach ($step in 'Checking','Available','Recheck','Opening','Starting','IcsConsent','Running','Waiting','Stopping','Error','Stopped') {
+        foreach ($step in 'Checking','Available','Recheck','Unverified','Opening','Starting','IcsConsent','Running','Waiting','Stopping','Error','Stopped') {
             Show-Phase $step ''
-            if ($ui.Check.IsEnabled -ne ($step -in @('Available','Recheck','Error','Stopped'))) { throw '网络检查按钮状态错误' }
+            if ($ui.Check.IsEnabled -ne ($step -in @('Available','Recheck','Unverified','Error','Stopped'))) { throw '网络检查按钮状态错误' }
             if ($step -eq 'Recheck' -and (!$ui.Toggle.IsEnabled -or $script:busy)) { throw '复核提示阻止了启动授权' }
             if (($ui.AllowOnce.Visibility -eq 'Visible') -ne ($step -eq 'IcsConsent')) { throw '共享确认按钮状态错误' }
             if ($step -eq 'IcsConsent' -and (!$script:busy -or !$ui.Toggle.IsEnabled -or $ui.Toggle.Content -ne '取消启动')) { throw '无法取消本次共享' }
@@ -375,13 +370,22 @@ try {
     catch { Set-Editor (Get-HotspotSettings -Fresh); Show-Phase Error $_.Exception.Message }
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromSeconds(1)
-    $timer.Add_Tick({ try { Update-Panel; Complete-PanelCheck } catch { $ui.Hint.Text = $_.Exception.Message } })
+    $timer.Add_Tick({
+        try {
+            Show-RequestedHotspotPanel $panelGate $window $script:joinDialog
+            Update-Panel
+            Complete-PanelCheck
+        } catch { $ui.Hint.Text = $_.Exception.Message }
+    })
+    $window.Add_ContentRendered({ Confirm-HotspotPanel $LauncherReady })
     $timer.Start()
     try { [void]$window.ShowDialog() } finally {
         $timer.Stop()
         if ($script:probe) { $script:probe.Runner.Stop(); $script:probe.Runner.Dispose() }
     }
 } catch {
-    if ($CheckLayout -or $CheckNetwork) { throw }
-    [void][Windows.MessageBox]::Show($_.Exception.Message,'宽带热点启动失败','OK','Error')
+    if ($CheckLayout -or $CheckNetwork -or !(Get-Command Show-HotspotPanelFailure -CommandType Function -ErrorAction SilentlyContinue)) { throw }
+    Show-HotspotPanelFailure $_ $LauncherReady
+} finally {
+    if ($panelGate) { $panelGate.Dispose() }
 }

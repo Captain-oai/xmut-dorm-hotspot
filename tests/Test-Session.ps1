@@ -34,16 +34,38 @@ public class DummyPublisher {
 }
 public static class DshDhcp {
     public static bool IsRunning;
+    public static string Mode, LastError;
+    public static void CheckLeaseFile(string dir) {
+        if (Mode == "EmptyRecent") throw new InvalidOperationException("lease-empty-recent");
+    }
     public static void Start(string dir, int index, int mtu, string[] dns) {
-        if(index != 73 || mtu != 1492 || dns.Length != 2 || dns[0] != "192.0.2.53")
+        if(index != 73 || mtu != 1492 || (Mode == "Optional" || Mode == "DnsExited" ?
+            dns.Length != 1 || dns[0] != "192.168.137.1" :
+            dns.Length != 2 || dns[0] != "192.0.2.53" || dns[1] != "198.51.100.53"))
             throw new InvalidOperationException("Invalid DHCP parameters");
-        IsRunning = true;
+        if (Mode == "Locked") throw new InvalidOperationException("lease-unavailable");
+        if (Mode == "Corrupt") throw new InvalidOperationException("lease-invalid");
+        LastError = Mode == "WriteFailed" ? "lease-write-failed" : "SocketException";
+        IsRunning = Mode != "DhcpFailed" && Mode != "WriteFailed";
     }
     public static void Stop() { IsRunning = false; }
 }
 public static class DshDnsFwd {
     public static bool IsRunning;
-    public static void Start(string bind, string server) { throw new Exception("test relay failure"); }
+    public static void Start(string bind, string[] servers) {
+        if (servers.Length != 2 || servers[0] != "192.0.2.53" || servers[1] != "198.51.100.53")
+            throw new Exception("Missing relay fallback");
+        if (DshDhcp.Mode == "DnsFailed") throw new Exception("test relay failure");
+        IsRunning = DshDhcp.Mode != "DnsExited";
+    }
+    public static void Stop() { IsRunning = false; }
+}
+public static class DshProxy {
+    public static bool IsRunning;
+    public static void Start(string bind, int port) {
+        if (port != 8080 || bind != "192.168.137.1") throw new Exception("Unexpected proxy address");
+        IsRunning = DshDhcp.Mode != "ProxyExited";
+    }
     public static void Stop() { IsRunning = false; }
 }
 "@
@@ -65,8 +87,9 @@ function Get-HotspotWlanFailureCode([datetime]$Since, [string]$Ssid) {
     return ''
 }
 function Get-ActiveWfd {
-    if ($script:ap.Status -eq 'Started') { [pscustomobject]@{ifIndex=73} }
+    if ($script:ap.Status -eq 'Started') { [pscustomobject]@{ifIndex=73; InterfaceGuid=$script:guid} }
 }
+function Test-HotspotAdapter($State,[switch]$RequireUp) { return ($RequireUp -and $script:ap.Mode -ne 'Unplugged') }
 function New-HotspotPublisher($Options) { return $script:ap }
 function Get-HotspotUplink([string]$Alias) {
     $script:checks++
@@ -76,10 +99,12 @@ function Get-HotspotUplink([string]$Alias) {
 function New-HotspotNetworkState($HotspotIndex,$UpstreamIndex) {
     if ($HotspotIndex -ne 73 -or $UpstreamIndex -ne 54) { throw 'Incorrect interface' }
     # The NAT is named from the first 40 bits. Keep the full ID for the session.
-    [pscustomobject]@{ Restored=$false; Id='00443214da634adf9f0673dac3d8bca2'; NatName='HSABCDEFG2'; NatInstance='session-instance' }
+    [pscustomobject]@{ HotspotGuid=''; UpstreamAlias=''; Restored=$false; Id='00443214da634adf9f0673dac3d8bca2'; NatName='HSABCDEFG2'; NatInstance='session-instance' }
 }
 function Enable-HotspotNetwork($State,[switch]$EnableDns,[switch]$EnableProxy,[switch]$AllowIcsPause,[scriptblock]$ConfirmIcsPause) {
-    if ($EnableProxy -or $AllowIcsPause -or [bool]$EnableDns -ne $script:failDns) { throw 'Unexpected switch state' }
+    if ($State.HotspotGuid -ne $script:guid) { throw 'Expected Wi-Fi Direct identity missing' }
+    if ($State.UpstreamAlias -cne $script:line.Name) { throw 'Verified PPP identity missing' }
+    if ([bool]$EnableProxy -ne $script:proxy -or $AllowIcsPause -or [bool]$EnableDns -ne $script:relay) { throw 'Unexpected switch state' }
     if ($script:ap.Mode -eq 'BothFailed') { throw 'test network setup failure' }
 }
 function Get-NetIPAddress($InterfaceIndex,$AddressFamily,$ErrorAction) {
@@ -92,7 +117,7 @@ function Get-NetNat($Name,$ErrorAction) {
     [pscustomobject]@{Name=$Name; Active=$true; InstanceID=$instance; InternalIPInterfaceAddressPrefix='192.168.137.0/24'}
 }
 function Restore-HotspotNetwork($State) {
-    if ([DshDhcp]::IsRunning -or $script:ap.Status -ne 'Started') { throw 'Invalid rollback order' }
+    if ([DshDhcp]::IsRunning -or [DshProxy]::IsRunning -or [DshDnsFwd]::IsRunning -or $script:ap.Status -ne 'Started') { throw 'Invalid rollback order' }
     $State.Restored=$true
     $script:restored=$true
 }
@@ -104,6 +129,8 @@ if (!$fn -or $errors.Count) { throw 'Cannot load isolated session function' }
 . ([scriptblock]::Create($fn.Extent.Text))
 $script:line=[pscustomobject]@{Name='Test'; Index=54; Address='192.0.2.9'; Mtu=1492; Dns=@('192.0.2.53','198.51.100.53')}
 $modes = 'Normal','Drop','NatReplaced','DnsFailed','StartFailed','Aborted','StopThrewAfterSuccess','StopDelayed','StopFailed','BothFailed'
+$modes += 'Unplugged','Optional','Locked','EmptyRecent','Corrupt','DhcpFailed','WriteFailed','DnsExited','ProxyExited'
+$script:guid = [guid]::NewGuid()
 foreach ($mode in $modes) {
     $script:checks = 0
     $script:natChecks = 0
@@ -113,9 +140,12 @@ foreach ($mode in $modes) {
     $script:ready = $false
     $script:restored = $false
     $script:drop = $mode -eq 'Drop'
-    $script:failDns = $mode -eq 'DnsFailed'
+    [DshDhcp]::Mode = $mode
+    $script:relay = $mode -in 'DnsFailed','Optional','DnsExited'
+    $script:proxy = $mode -in 'Optional','ProxyExited'
     $settings = Get-HotspotSettings -Fresh
-    $settings.DnsRelay = $script:failDns
+    $settings.DnsRelay = $script:relay
+    $settings.Proxy = $script:proxy
     $retry = $null
     $failure = ''
     try {
@@ -123,10 +153,10 @@ foreach ($mode in $modes) {
     } catch {
         $failure = $_.Exception.Message
     }
-    $beforeNetwork = $mode -in @('StartFailed','Aborted')
+    $beforeNetwork = $mode -in @('StartFailed','Aborted','EmptyRecent')
     $stopFailed = $mode -in @('StopFailed','BothFailed')
-    $expectedReady = $mode -in @('Normal','StopThrewAfterSuccess','StopDelayed','StopFailed')
-    if ($script:ap.StartCalls -ne 1 -or [DshDhcp]::IsRunning -or [DshDnsFwd]::IsRunning -or
+    $expectedReady = $mode -in @('Normal','Optional','StopThrewAfterSuccess','StopDelayed','StopFailed')
+    if ($script:ap.StartCalls -ne [int]($mode -ne 'EmptyRecent') -or [DshDhcp]::IsRunning -or [DshDnsFwd]::IsRunning -or
         $script:restored -eq $beforeNetwork -or $script:ready -ne $expectedReady) {
         throw "Session cleanup or readiness failure in $mode. $failure"
     }
@@ -144,6 +174,14 @@ foreach ($mode in $modes) {
     }
     if (!$stopFailed -and !$beforeNetwork -and $script:ap.StopCalls -ne 1) { throw "Redundant stop in $mode" }
     switch ($mode) {
+        'Unplugged' { if ($failure -notmatch '网卡') { throw "Adapter removal missed. $failure" } }
+        'Locked' { if ($failure -notmatch '读取地址记录' -or $script:Step -ne 'Dhcp') { throw $failure } }
+        'EmptyRecent' { if ($failure -notmatch '一小时' -or $script:Step -ne 'Dhcp') { throw $failure } }
+        'Corrupt' { if ($failure -notmatch '地址记录损坏' -or $script:Step -ne 'Dhcp') { throw $failure } }
+        'WriteFailed' { if ($failure -notmatch '保存地址记录' -or $script:Step -ne 'Dhcp') { throw $failure } }
+        'DhcpFailed' { if ($failure -notmatch '地址分配' -or $script:Step -ne 'Dhcp') { throw $failure } }
+        'DnsExited' { if ($failure -notmatch 'DNS 转发' -or $script:Step -ne 'DnsRelay') { throw $failure } }
+        'ProxyExited' { if ($failure -notmatch 'HTTP 代理' -or $script:Step -ne 'Proxy') { throw $failure } }
         'StartFailed' {
             if ($failure -notmatch '0x80070005' -or $script:FailureCode -ne '0x80070005' -or $script:Step -ne 'WiFiDirect') {
                 throw "Missing original COM start error. $failure"

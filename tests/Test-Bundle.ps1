@@ -1,0 +1,60 @@
+#requires -Version 5.1
+# Verify on-disk artifacts independently of the packaging script and its buffers.
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateNotNullOrEmpty()][string]$Tag
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$root = Split-Path -Parent $PSScriptRoot
+$launcher = Join-Path $OutputDirectory 'pppoe-hotspot/XMUT-hotspot.exe'
+$info = (Get-Item -LiteralPath $launcher).VersionInfo
+if (!$Tag) { $Tag = 'v' + $info.ProductVersion }
+if ($Tag -cnotmatch '\Av([0-9]+\.[0-9]+\.[0-9]+)\z' -or
+    $info.ProductVersion -cne $Matches[1] -or $info.FileVersion -cne ($Matches[1] + '.0')) {
+    throw "Launcher version does not match $Tag"
+}
+$panel = [IO.File]::ReadAllText((Join-Path $root 'win/Hotspot.xaml'))
+if (!$panel.Contains('PPPoE Hotspot ' + $Tag + '"')) { throw 'Panel version mismatch' }
+
+# Reject a mismatched candidate before creating files or invoking the compiler.
+$probe = Join-Path $OutputDirectory ([Guid]::NewGuid().ToString('N'))
+try {
+    & (Join-Path $root 'Build-StudentBundle.ps1') -OutputDirectory $probe -Tag 'v0.0.0-invalid'
+    throw 'Unexpected success on tag mismatch'
+} catch {
+    if ($_.Exception.Message -notlike 'Tag mismatch:*') { throw }
+}
+if (Test-Path -LiteralPath $probe) { throw 'Tag mismatch created output' }
+
+function Assert-BundleHash($Archive, [string]$EntryName, [string]$ExpectedPath) {
+    $entry = $Archive.GetEntry($EntryName)
+    if (!$entry) { throw "Missing entry: $EntryName" }
+    $stream = $entry.Open()
+    try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+    finally { $stream.Dispose() }
+    if ($hash -cne (Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256).Hash) {
+        throw "SHA256 mismatch: $EntryName"
+    }
+}
+
+$sums = @(Get-Content -LiteralPath (Join-Path $OutputDirectory 'SHA256SUMS.txt') -Encoding ASCII)
+if ($sums.Count -ne 2) { throw 'Wrong number of ZIP hashes' }
+foreach ($kind in 'Windows','Source') {
+    $file = "PPPoE-Hotspot-$kind.zip"
+    $path = (Get-Item -LiteralPath (Join-Path $OutputDirectory $file)).FullName
+    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    if ($sums -cnotcontains "$hash  $file") { throw "ZIP hash mismatch: $file" }
+    $archive = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $exe = if ($kind -eq 'Windows') { 'XMUT-hotspot.exe' } else { 'PPPoE-Hotspot/XMUT-hotspot.exe' }
+        Assert-BundleHash $archive $exe $launcher
+        foreach ($entry in 'LICENSE','Hotspot.cmd','win/Hotspot.cmd','win/Hotspot.ps1','win/PanelInstance.ps1','win/Hotspot.xaml','win/Preflight.ps1') {
+            Assert-BundleHash $archive "PPPoE-Hotspot/$entry" (Join-Path $root $entry)
+        }
+        if ($kind -eq 'Source') {
+            Assert-BundleHash $archive 'PPPoE-Hotspot/win/Launcher.cs' (Join-Path $root 'win/Launcher.cs')
+        }
+    } finally { $archive.Dispose() }
+}
+Write-Output "Bundle checks passed ($Tag, SHA256, freshly built launcher, original LICENSE and entry points)."

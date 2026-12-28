@@ -34,6 +34,10 @@ function Get-NetNat {
 }
 function Get-NetNatStaticMapping { $db.Mappings }
 function Get-NetNatExternalAddress { $db.Addresses }
+function Get-Service { throw 'unexpected service query' }
+function Get-NetIPInterface { throw 'unexpected link query' }
+function Get-NetAdapter { throw 'unexpected adapter query' }
+function Get-HotspotUplinkGuid { throw 'unexpected uplink query' }
 function Get-NetIPAddress {
     [pscustomobject]@{IPAddress='192.0.2.13';AddressState='Preferred'}
     [pscustomobject]@{IPAddress='198.51.100.8';AddressState='Preferred'}
@@ -70,14 +74,16 @@ function Remove-NetNat($InputObject) {
     $db.Removed++
     $db.Nats = @()
 }
-function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn, [switch]$LegacyName, [string]$NetLuid) {
+function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn, [switch]$LegacyName, [switch]$LegacyShortName, [string]$NetLuid) {
     Reset-Fixture
     $state = New-HotspotNetworkState 5 9
     $state.HotspotAlias = 'Test* adapter'
+    $state.HotspotGuid = '{894e88ac-a5a5-4924-9220-fa77e74f69fd}'
+    $state.UpstreamAlias = 'Test PPP'
     $state.NetLuid = $NetLuid
     $state.Program = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
     $state.Services = @('DHCP')
-    Save-HotspotRecoveryRecord $state
+    Save-HotspotRecoveryRecord $state 'Nat'
     if ($IntentOnly) { return $state }
     $db.Nats = @([pscustomobject]@{
         Name=$state.NatName; InstanceID='unique-id'; InternalIPInterfaceAddressPrefix=$state.Subnet
@@ -85,13 +91,16 @@ function New-InterruptedSession([switch]$IntentOnly, [switch]$BeforeReturn, [swi
     })
     if ($BeforeReturn) { return $state }
     $state.NatInstance = 'unique-id'
-    Save-HotspotRecoveryRecord $state
+    Save-HotspotRecoveryRecord $state 'Ready'
     $db.Rules = @([pscustomobject]@{Name="DSH-$($state.Id)-DHCP"})
-    if ($LegacyName) {
-        # Simulate a valid journal written by the previous release, independently
-        # of the current writer. Only the NAT naming convention has changed.
-        $record = ConvertFrom-Json -InputObject $db.Value
-        $state.NatName = $record.Name = $db.Nats[0].Name = "DSHHotspot-$($state.Id)"
+    if ($LegacyName -or $LegacyShortName) {
+        if ($LegacyName) { $state.NatName = $db.Nats[0].Name = "DSHHotspot-$($state.Id)" }
+        # Real v1 shape, independently of the v2 writer.
+        $record = [ordered]@{
+            Version=1; Id=$state.Id; Name=$state.NatName; Subnet=$state.Subnet; Instance=$state.NatInstance
+            Alias=$state.HotspotAlias; Program=$state.Program; Services=@('DHCP')
+        }
+        if ($NetLuid) { $record.NetLuid = $NetLuid }
         $db.Value = ConvertTo-Json -InputObject $record -Depth 3 -Compress
     }
     return $state
@@ -141,6 +150,10 @@ $record = Get-HotspotRecoveryRecord
 Assert-Case ($record.Name -ceq "DSHHotspot-$($state.Id)" -and $record.Id -ceq $state.Id) 'accept the previous full-length journal name'
 Invoke-HotspotRecovery
 Assert-Case (!$db.Nats.Count -and !$db.Value -and !$db.Rules.Count -and $db.Removed -eq 2) 'recover verified previous-release NAT and firewall rule'
+$state = New-InterruptedSession -LegacyShortName -NetLuid '19984723363151872'
+Assert-Case ((Get-HotspotRecoveryRecord).Version -eq 1) 'accept v1 short-name record with LUID'
+Invoke-HotspotRecovery
+Assert-Case (!$db.Value -and $db.Removed -eq 2 -and $db.CleanupLuid -ceq $state.NetLuid) 'recover verified v1.0.2 NAT and rules'
 
 foreach ($legacy in $false,$true) {
     foreach ($fault in 'missing','otherId','wrongName','wrongCase','differentInstance') {
@@ -218,8 +231,34 @@ $state = New-InterruptedSession -IntentOnly
 Invoke-HotspotRecovery
 Assert-Case (!$db.Value -and !$db.Removed) 'crash before provider call'
 $state = New-InterruptedSession -BeforeReturn
-Invoke-HotspotRecovery
-Assert-Case (!$db.Value -and !$db.Nats.Count -and $db.Removed -eq 1) 'crash inside provider call'
+Assert-Blocked 'unconfirmed NAT instance during provider call'
+Assert-Case ($db.Value -and $db.Nats.Count -eq 1) 'preserve ambiguous NAT when the instance ID is unknown'
+foreach ($legacy in $true,$false) {
+    $state = New-InterruptedSession -LegacyName:$legacy -LegacyShortName:(!$legacy)
+    $record = Get-HotspotRecoveryRecord
+    $record.Instance = ''
+    $db.Value = ConvertTo-Json -InputObject $record -Depth 3 -Compress
+    Assert-Blocked 'legacy intent without a confirmed NAT instance must not authorize removal'
+}
+$state = New-InterruptedSession -IntentOnly
+$db.Rules = @([pscustomobject]@{Name="DSH-$($state.Id)-DHCP"})
+Assert-Blocked 'firewall rule before the recorded rule stage'
+foreach ($field in 'HotspotIndex','HotspotGuid','UpstreamIndex','UpstreamAlias','IcsPaused','Stage','RestoreDhcp','HotspotForwarded','UpstreamForwarded') {
+    $state = New-InterruptedSession
+    $record = Get-HotspotRecoveryRecord
+    $record.$field = $null
+    $db.Value = ConvertTo-Json -InputObject $record -Depth 3 -Compress
+    Assert-Blocked "v2 missing field $field"
+}
+$state = New-InterruptedSession
+$db.Value = $db.Value.Replace('"Version":2','"Version":1')
+Assert-Blocked 'no downgrade of v2'
+$state = New-InterruptedSession -IntentOnly
+$db.Value = $db.Value.Replace('"Stage":"Nat"','"Stage":"Address"')
+$before = $db.Writes
+try { Save-HotspotRecoveryRecord $state 'NatCreated' } catch { }
+try { Clear-HotspotRecoveryRecord $state.Id $state.JournalRaw } catch { }
+Assert-Case ($db.Writes -eq $before -and (Get-HotspotRecoveryRecord).Stage -ceq 'Address') 'no overwrite or clear after same-session change'
 $state = New-InterruptedSession
 $db.Nats = @()
 Invoke-HotspotRecovery
@@ -248,7 +287,7 @@ foreach ($change in 'name','instance','subnet','external','mapping','address','w
         'invalidService' { $db.Value=$db.Value.Replace('DHCP','*') }
         'arrayName' { $db.Value=$db.Value.Replace('"Name":"'+$state.NatName+'"','"Name":[]') }
         'arrayPrefix' { $db.Value=$db.Value.Replace('"Subnet":"192.168.137.0/24"','"Subnet":[]') }
-        'arrayVersion' { $db.Value=$db.Value.Replace('"Version":1','"Version":[1]') }
+        'arrayVersion' { $db.Value=$db.Value.Replace('"Version":2','"Version":[2]') }
         'missingRecord' { $db.Value=$null }
         'loss' { $db.NatFail=$true }
     }
@@ -265,7 +304,7 @@ Assert-Case (!$db.Value -and $db.Removed -eq 2) 'retry partial recovery'
 $state = New-InterruptedSession -IntentOnly
 $other = New-HotspotNetworkState 5 9
 $failed=$false
-try { Save-HotspotRecoveryRecord $other } catch { $failed=$true }
+try { Save-HotspotRecoveryRecord $other 'Nat' } catch { $failed=$true }
 Assert-Case ($failed -and (Get-HotspotRecoveryRecord).Id -ceq $state.Id) 'never overwrite another session'
 $failed=$false
 try { Clear-HotspotRecoveryRecord $other.Id } catch { $failed=$true }
@@ -273,6 +312,7 @@ Assert-Case ($failed -and (Get-HotspotRecoveryRecord).Id -ceq $state.Id) 'never 
 Reset-Fixture
 $db.ReadOnly=$true
 $failed=$false
-try { Save-HotspotRecoveryRecord $other } catch { $failed=$true }
-Assert-Case ($failed -and !$other.Journaled) 'failure to arm journal'
+$state.Journaled = $false
+try { Save-HotspotRecoveryRecord $state 'Nat' } catch { $failed=$_.Exception.Message -match 'mock write failure' }
+Assert-Case ($failed -and !$state.Journaled) 'failure to arm journal'
 Write-Output "Recovery offline checks passed ($script:passed)."

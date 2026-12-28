@@ -16,4 +16,4 @@ for ($i=0; $i -lt 90; $i++) {
     if ($now.Phase -eq 'Error') { throw $now.Message }
     if ($now.Phase -ne 'Starting') { Write-Output $now.Message; return }
 }
-Write-Warning '尚未确认热点就绪，请打开 Hotspot.cmd 查看状态。'
+Write-Warning '尚未确认热点就绪，请打开 XMUT-hotspot.exe 查看状态。'

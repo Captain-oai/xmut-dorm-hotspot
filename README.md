@@ -7,7 +7,7 @@
 **把 Windows 上已拨通的 PPPoE 宽带共享为 Wi‑Fi 热点**
 **Share a Windows PPPoE connection with phones and tablets over Wi‑Fi.**
 
-v1.0.2 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
+v1.0.3 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 
 [![Release](https://img.shields.io/github/v/release/Captain-oai/xmut-dorm-hotspot?display_name=tag&sort=semver)](https://github.com/Captain-oai/xmut-dorm-hotspot/releases)
 [![Stars](https://img.shields.io/github/stars/Captain-oai/xmut-dorm-hotspot?style=flat)](https://github.com/Captain-oai/xmut-dorm-hotspot/stargazers)
@@ -23,7 +23,7 @@ v1.0.2 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 
 ## 背景与目的
 
-本项目最初的出发点是解决一个具体的网络共享问题：在**厦门理工学院（XMUT）**校园宽带环境下，电脑通过 PPPoE 拨号接入校园网，而不需要路由器，把已经拨通的网络通过 Wi‑Fi 共享给手机、iPad 等终端使用。
+本项目最初的出发点是解决一个具体的网络共享问题：在**厦门理工学院（XMUT）**校园宽带环境下，电脑通过 PPPoE 拨号接入校园网，需要把已经拨通的网络通过 Wi‑Fi 共享给手机、iPad 等终端使用。
 
 实际使用中发现，Windows 自带的“移动热点”无法正确识别 PPPoE 上游；同时系统共享服务（ICS/SharedAccess）会占用 DHCP/DNS 等相关端口，与第三方热点工具发生资源冲突，导致热点无法稳定启动或无法正常分配地址。为此也考察过路由器反向共享等备选方案，试图绕开系统共享端口被占用带来的限制，最终选择了更可控的本机方案。
 
@@ -37,21 +37,24 @@ v1.0.2 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 - **只共享真正的 PPPoE 出口**：通过 RAS 识别 PPPoE 接口，检查默认路由和 DNS；出口不明确时停止启动，不强行改写系统路由。
 - **自带 DHCP**：`192.168.137.20`–`192.168.137.199`，支持租约持久化、地址冲突处理和 MTU 提示（DHCP option 26）。
 - **可选的网络服务**：本机 UDP DNS 转发（带缓存）与 HTTP 代理，默认均关闭。
-- **可选的 HTTP 代理**：让走系统代理的手机 HTTP(S) 请求经电脑发出（Windows 网络栈；明文 HTTP 的 `User-Agent` 改为 Windows Chrome 值），降低被上游识别为共享热点的风险；详见“哪些设置需要改”。
 - **启动前检查与退出恢复**：检查已有 WinNAT、端口占用、ICS、无线开关与 Wi‑Fi Direct 网卡；正常停止后移除本次临时 NAT、防火墙规则和转发改动。
 - **配置与密码保护**：热点密码使用当前 Windows 账户的数据保护功能加密保存；不收集校园账号、宽带密码或上网内容。
 - **轻量依赖**：Windows 自带 PowerShell 5.1 与系统组件即可运行，不需要 Python、Node.js 或手机端 App。
-- **桌面启动器**：双击 `XMUT-hotspot.exe` 即可打开界面，不弹命令提示符黑框；`Hotspot.cmd` 保留为备用入口。
+- **桌面启动器**：双击 `XMUT-hotspot.exe` 打开界面。与备用入口 `Hotspot.cmd` 混合启动时，同一账户在当前桌面会话只打开一个面板。打开面板无需管理员权限。
 
 ## 三分钟上手
 
 1. **电脑先上网。** 插好网线，按学校要求完成认证，再在 Windows 中拨通 PPPoE 宽带。确认电脑能打开网页。**必须打开电脑的 Wi‑Fi 开关**，用于发出热点，无需连接其他无线网络。先关闭其他热点和无线投屏。
-2. **开启热点。** 解压整个文件夹，双击最外层的 `XMUT-hotspot.exe`（无黑框启动；`Hotspot.cmd` 保留为备用入口）。可先点「检查网络」，只读检查无线开关、拨号、路由、DNS 和 WinNAT。确认热点名和密码后点击「开启热点」，使用当前 Windows 账户同意管理员权限。若提示系统共享占用端口，请按下方说明选择。等到界面显示「已开启」。
+2. **开启热点。** 完整解压后双击最外层的 `XMUT-hotspot.exe`。可先点「检查网络」，只读检查系统组件、无线设备、宽带、出口、DNS 和共享冲突。「待启动验证」表示还要实际开启一次，才能知道网卡能否发出热点。确认热点名和密码后点击「开启热点」，使用当前 Windows 账户同意管理员权限。若提示系统共享占用端口，请按下方说明选择。等到界面显示「已开启」。
 3. **手机或平板加入。** 点击「显示入网二维码」，用手机相机或系统 Wi‑Fi 扫码功能加入。也可以勾选「显示密码」，在设备上选择同名 Wi‑Fi 后手动输入。IP 和 DNS 保持自动；未启用 HTTP 代理时，代理选择关闭或无。
 
 二维码仅在电脑上生成，包含热点密码，请勿将其截图发到群里或上传到问题反馈区。
 
 关闭窗口后热点会继续运行。要停止共享，重新打开 `XMUT-hotspot.exe`（或 `Hotspot.cmd`），点击「关闭热点」。电脑休眠、关机或退出登录会中断共享。
+
+### 双击后没有看到窗口，怎么办？
+
+确认整个 ZIP 已解压，启动器与 `PPPoE-Hotspot` 文件夹在一起。可双击文件夹内的 `Hotspot.cmd` 查看启动提示。启动器故障日志位于 `%TEMP%\XMUT-hotspot-launcher.log`。反馈时只需提供故障阶段、错误类型和行号，不要附上个人目录或整份日志。
 
 ### 重启后提示防火墙规则无法确认归属，怎么办？
 
@@ -64,7 +67,7 @@ v1.0.2 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 重新下载或换目录不会重置这台电脑上的网络配置。先确认其他 Windows 账户和旧窗口都已正常停止共享。
 
 - **旧版提示参数值无效或错误 122**。当前版本使用 10 位共享名称，兼容对名称长度有限制的 Windows 系统。退出旧窗口，重新运行 `XMUT-hotspot.exe`（或 `Hotspot.cmd`）。
-- **上次用 v1.0.1 时意外关机或重启**。重新拨通宽带，点「开启热点」并同意管理员权限。程序会核对上次的会话记录，尝试清理能确认归属的 NAT 和临时防火墙规则。「检查网络」仅提示，不会执行清理。
+- **上次热点意外退出或电脑重启**。重新拨通宽带，点「开启热点」并同意管理员权限。程序会核对上次的会话记录，尝试清理能确认归属的 NAT 和临时防火墙规则。「检查网络」仅提示，不会执行清理。
 - **名称正好是 `DSHHotspot`，没有后缀**。v1.0.0 使用这个固定名称，缺少新版的归属记录。升级后也会保留。请先按 [WinNAT 排查步骤](docs/performance.md#winnat) 核实，避免误删其他共享配置。
 - **其他程序的 NAT 或归属不明的配置**。程序会保留并提示冲突。请联系该配置的维护者，勿一键清空 NAT。
 
@@ -81,6 +84,7 @@ v1.0.2 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 ## 使用条件与兼容性
 
 - 目标环境为 **Windows 11**、系统自带的 **Windows PowerShell 5.1**、支持 **Wi‑Fi Direct** 的无线网卡，以及可用的 **WinNAT** 和 **Windows 防火墙**组件。
+- v1.0.3 候选版尚待两台不同无线芯片和驱动的电脑完成实测。程序依据 Windows 提供的设备信息识别，发现多块活动虚拟网卡或网卡身份变化时会停止配置。只读检查无法保证实际发射和手机联网成功。
 - 需要能在当前 Windows 账户下提升管理员权限。启动器只在相关 PowerShell 进程中指定执行策略，不改系统策略。
 - 适用于 **Windows 上已建立的 PPPoE 拨号连接**。默认要求恰好一条活动 PPPoE；同时拨通多条时，在高级设置填写宽带连接名称。电脑只接局域网、由路由器拨号，或校园网只有 Wi‑Fi 802.1X 而没有 PPPoE 时，不适用。
 - 校园认证方式由各校决定：本项目不代替认证客户端、网页门户或拨号。其他学校只要同样具备 Windows PPPoE 上游，通常可以按相同方式使用；专用客户端、VLAN、仅网页认证等环境需要自行确认兼容性。
@@ -99,8 +103,8 @@ v1.0.2 · Windows 11 · PowerShell 5.1 · Wi‑Fi Direct · WinNAT · MIT
 | IPv4 DNS | 使用宽带提供的 DNS | 拨号没有提供解析地址时，填写运营商或管理员给出的 IPv4 地址 |
 | 等待宽带恢复 | 开启 | 上游中断后停止共享，等待两分钟。同名拨号恢复并重新通过路由检查后重开热点 |
 | 始终允许临时暂停系统共享 | 关闭 | 开启后，遇到系统共享占用所需端口时会自动暂停，不再逐次询问。若有其他设备依赖原有共享，请保持关闭 |
-| 本机 DNS 转发 | 关闭 | 可选的 IPv4 UDP 转发，使用首个解析地址，有缓存和并发上限，不提供 TCP 回退 |
-| HTTP 代理 | 关闭 | **抗检测用，可选**：让手机走系统代理的 HTTP(S) 请求经电脑发出（走电脑的 Windows 网络栈，明文 HTTP 的 `User-Agent` 改成 Windows Chrome），降低被上游识别为共享热点的风险。只在公网 IPv4 的 HTTP 80 / CONNECT 443 上转发，无认证（同热点设备均可使用）。需在手机端手动设代理 `192.168.137.1:8080`（步骤见[苹果](docs/client-ios.md) / [安卓](docs/client-android.md) 指南）；不解密 HTTPS、不加速、UDP/QUIC 不走代理 |
+| 本机 DNS 转发 | 关闭 | 默认直接向手机提供最多两个宽带 DNS。启用后由电脑通过 UDP 转发，首选解析服务不可用时尝试备用地址，合计限时 3 秒。手动填写 DNS 时只使用该地址 |
+| HTTP 代理 | 关闭 | 仅转发公网 IPv4 的 HTTP 80 和 CONNECT 443。明文 HTTP 每条连接一个请求，会改写 User-Agent。无认证，同热点设备均可使用。需在手机端手动设代理 `192.168.137.1:8080`（步骤见[苹果](docs/client-ios.md) / [安卓](docs/client-android.md) 指南）。不解密 HTTPS，不转发 UDP/QUIC |
 
 保存设置在点击「开启热点」时完成。密码使用当前 Windows 账户的数据保护功能加密。改密码后需要设备重新加入。
 
@@ -121,6 +125,7 @@ Windows PPPoE 宽带连接 → 校园宽带
 ```
 
 - `win/Hotspot.ps1` + `Hotspot.xaml`：WPF 窗口、配置与状态显示。
+- `win/PanelInstance.ps1` 与 `win/Preflight.ps1` 分别负责面板单实例与只读预检。
 - `win/Activate-Hotspot.ps1`：启动、监控、重连与清理流程。
 - `win/Upstream.ps1` + `RasBroadband.cs`：识别 PPPoE 接口、默认路由与 DNS。
 - `win/NetworkState.ps1`：网关地址、WinNAT、IPv4 转发、防火墙规则与系统共享临时暂停/恢复。
@@ -152,6 +157,10 @@ Windows 原生移动热点不识别 PPPoE 上游，并且系统共享服务（IC
 
 先看电脑上的界面是否显示「等待拨号」。确认电脑仍可以通过目标宽带上网，检查手机有没有保留旧的手动代理。保持 IP 和 DNS 自动，再尝试忽略网络并重连。
 
+**提示无法读取或保存地址记录**
+
+请先检查文件占用、磁盘空间和当前账户的写入权限，稍后重试。如果提示记录损坏，请保留原文件并联系维护者。直接清空记录可能让正在使用的地址再次分配给另一台设备。
+
 **看不到热点或无法启动**
 
 若提示 `0x80342002`，表示启动时无线网卡处于断电状态。点击「打开 Wi‑Fi 设置」，关闭飞行模式并打开 Wi‑Fi，等几秒再试。此时显示「未连接」也可以开热点。
@@ -174,9 +183,9 @@ Windows 原生移动热点不识别 PPPoE 上游，并且系统共享服务（IC
 
 运行文件保存在 `%LOCALAPPDATA%\PPPoE-Hotspot`，包括加密配置、当前状态、停止请求、租约和简短的状态日志。租约使用设备标识摘要和到期时间。状态可能包含本地错误信息。不要上传运行目录、抓包或原始日志。
 
-当前版本每次为 NAT 生成独立名称，由管理员进程在 Windows 注册表 `HKEY_LOCAL_MACHINE` 写入用于恢复的会话记录。程序不安装常驻服务。
+当前版本每次为 NAT 生成独立名称。管理员进程在变更前将阶段、网卡身份和需恢复的设置写入本机注册表 `HKEY_LOCAL_MACHINE`。记录只在本机用于核对归属，请勿上传。程序不安装常驻服务。
 
-程序会创建临时热点、设置网关地址和 IPv4 转发、创建本次 NAT 和按接口限制的防火墙规则。正常停止时立即尝试恢复。强行终止、断电或网卡突然消失后，下次启动的自动清理范围仅限能核实归属的 NAT 和临时防火墙规则。系统共享服务、网卡地址与转发状态仍需单独检查。路由轮询有间隔，不能保证每个应用和数据包的实际路径。
+程序会创建临时热点、设置网关地址和 IPv4 转发、创建本次 NAT 和按接口限制的防火墙规则。正常停止时立即尝试恢复。强行终止、断电或网卡突然消失后，下次启动只自动清理能核实归属的 NAT 和临时防火墙规则。系统共享、网卡地址和转发状态如有未结清项，会保留记录并提示核对。请先处理该提示，再考虑回退旧版。路由轮询有间隔，不能保证每个应用和数据包的实际路径。
 
 ## 开发与验证
 
@@ -196,10 +205,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-Launcher.ps1
 ```
 
-打包本地交付包（`XMUT-hotspot.exe` 位于 Windows 包根目录，其余运行文件位于 `PPPoE-Hotspot/`）：
+打包脚本会重新编译启动器并核对版本。请使用新的输出目录。Windows 包根目录放置 `XMUT-hotspot.exe`，其余运行文件位于 `PPPoE-Hotspot/`。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory .\dist
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -Tag v1.0.3 -OutputDirectory .\dist
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Bundle.ps1 -Tag v1.0.3 -OutputDirectory .\dist
 ```
 
 发布前请确认没有把运行目录、日志、抓包、旧 Git 历史或旧版系统修改脚本带入仓库。更多说明见 [CONTRIBUTING.md](https://github.com/Captain-oai/xmut-dorm-hotspot/blob/main/CONTRIBUTING.md)。

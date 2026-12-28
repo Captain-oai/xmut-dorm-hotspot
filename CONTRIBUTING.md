@@ -42,7 +42,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1
 ## 本地打包
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory .\dist-next
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory .\dist-next -Tag v1.0.3
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Bundle.ps1 -OutputDirectory .\dist-next -Tag v1.0.3
 ```
 
 打包脚本按白名单导出，并检查可疑文本。发布前请人工复核导出内容、图片、许可署名和测试样本。

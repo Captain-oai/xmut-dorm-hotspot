@@ -232,7 +232,7 @@ internal sealed class DshDnsCache
 public static class DshDnsFwd
 {
     private static readonly object gate = new object();
-    private static readonly HashSet<UdpClient> pending = new HashSet<UdpClient>();
+    private static readonly HashSet<CancellationTokenSource> pending = new HashSet<CancellationTokenSource>();
     private static volatile UdpClient listener;
     private static volatile string error = "";
     private static long queries, replies, hits, rejected;
@@ -254,32 +254,39 @@ public static class DshDnsFwd
             UdpClient old = listener;
             listener = null;
             if (old != null) old.Close();
-            var sockets = new List<UdpClient>(pending);
+            var requests = new List<CancellationTokenSource>(pending);
             pending.Clear();
-            foreach (UdpClient s in sockets) s.Close();
+            foreach (var request in requests) request.Cancel();
         }
     }
 
-    public static void Start(string bindIp, string upstream)
+    public static void Start(string bindIp, params string[] upstream)
     {
         lock (gate)
         {
             if (IsRunning) return;
             IPAddress bind = DshAccess.BindAddress(bindIp);
-            IPAddress ip = IPAddress.Parse(upstream);
-            if (ip.AddressFamily != AddressFamily.InterNetwork || ip.Equals(bind) ||
-                ip.Equals(IPAddress.Any) || ip.GetAddressBytes()[0] >= 224)
-                throw new ArgumentException("Invalid IPv4 DNS server");
+            if (upstream == null || upstream.Length < 1 || upstream.Length > 2)
+                throw new ArgumentException("Supply one or two DNS servers");
+            var servers = new IPEndPoint[upstream.Length];
+            for (int i = 0; i < upstream.Length; i++)
+            {
+                IPAddress ip;
+                if (!IPAddress.TryParse(upstream[i], out ip) || ip.AddressFamily != AddressFamily.InterNetwork ||
+                    IPAddress.IsLoopback(ip) || DshAccess.LocalNetwork(ip, bind, IPAddress.Parse("255.255.255.0")) ||
+                    ip.GetAddressBytes()[0] == 0 || ip.GetAddressBytes()[0] >= 224)
+                    throw new ArgumentException("Invalid IPv4 DNS server");
+                servers[i] = new IPEndPoint(ip, 53);
+            }
             var udp = new UdpClient();
             try
             {
                 udp.ExclusiveAddressUse = true;
                 udp.Client.ReceiveTimeout = 5000;
                 udp.Client.Bind(new IPEndPoint(bind, 53));
-                var server = new IPEndPoint(ip, 53);
                 error = "";
                 listener = udp;
-                var t = new Thread(delegate() { Loop(udp, bind, server); });
+                var t = new Thread(delegate() { Loop(udp, bind, servers); });
                 t.IsBackground = true;
                 t.Start();
             }
@@ -287,7 +294,7 @@ public static class DshDnsFwd
         }
     }
 
-    private static void Loop(UdpClient udp, IPAddress bind, IPEndPoint server)
+    private static void Loop(UdpClient udp, IPAddress bind, IPEndPoint[] servers)
     {
         var cache = new DshDnsCache();
         try
@@ -315,15 +322,15 @@ public static class DshDnsFwd
                     if (Send(udp, client, hit)) Interlocked.Increment(ref hits);
                     continue;
                 }
-                UdpClient up;
+                CancellationTokenSource request;
                 lock (gate)
                 {
                     if (listener != udp) break;
                     if (pending.Count >= 32) { Interlocked.Increment(ref rejected); continue; }
-                    up = new UdpClient();
-                    pending.Add(up);
+                    request = new CancellationTokenSource();
+                    pending.Add(request);
                 }
-                Forward(udp, up, server, client, cache, q, end, key);
+                Forward(udp, request, servers, client, cache, q, end, key);
             }
         }
         catch (Exception ex) { if (listener == udp) error = ex.GetType().Name; }
@@ -341,25 +348,70 @@ public static class DshDnsFwd
         }
     }
 
-    private static async void Forward(UdpClient udp, UdpClient up, IPEndPoint server,
+    // Each attempt has a fresh connected socket. Reserve half the budget for a
+    // second resolver; an early failure leaves the rest available to it.
+    internal static async Task<byte[]> Resolve(IPEndPoint[] servers, byte[] q, int end, string key,
+        DshDnsCache cache, CancellationToken cancel, int budgetMs)
+    {
+        long deadline = clock.ElapsedMilliseconds + budgetMs;
+        byte[] failure = null;
+        for (int i = 0; i < servers.Length && !cancel.IsCancellationRequested; i++)
+        {
+            int remaining = (int)(deadline - clock.ElapsedMilliseconds);
+            if (remaining <= 0) break;
+            int slice = Math.Max(1, remaining / (servers.Length - i));
+            try
+            {
+                using (var up = new UdpClient())
+                using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                using (attempt.Token.Register(up.Client.Close))
+                {
+                    attempt.CancelAfter(slice);
+                    up.Connect(servers[i]);
+                    up.Send(q, q.Length);
+                    var result = await up.ReceiveAsync().ConfigureAwait(false);
+                    if (attempt.IsCancellationRequested || clock.ElapsedMilliseconds > deadline) continue;
+                    if (!result.RemoteEndPoint.Equals(servers[i]) ||
+                        !cache.Accept(q, end, key, result.Buffer, clock.ElapsedMilliseconds))
+                    { Interlocked.Increment(ref rejected); continue; }
+                    int rcode = result.Buffer[3] & 15;
+                    // Retry SERVFAIL and REFUSED only. NXDOMAIN, NODATA and TC
+                    // are meaningful responses and should reach the client intact.
+                    if ((result.Buffer[2] & 2) != 0 || (rcode != 2 && rcode != 5)) return result.Buffer;
+                    failure = result.Buffer;
+                }
+            }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+        }
+        return cancel.IsCancellationRequested ? null : failure;
+    }
+
+    private static async void Forward(UdpClient udp, CancellationTokenSource request, IPEndPoint[] servers,
         IPEndPoint client, DshDnsCache cache, byte[] q, int end, string key)
     {
         try
         {
-            using (up)
-            using (var timer = new Timer(delegate { up.Close(); }, null, 3000, Timeout.Infinite))
+            byte[] answer = await Resolve(servers, q, end, key, cache, request.Token, 3000).ConfigureAwait(false);
+            if (request.IsCancellationRequested) return;
+            if (answer == null)
             {
-                up.Connect(server);
-                up.Send(q, q.Length);
-                var result = await up.ReceiveAsync().ConfigureAwait(false);
-                if (!result.RemoteEndPoint.Equals(server) ||
-                    !cache.Accept(q, end, key, result.Buffer, clock.ElapsedMilliseconds))
-                { Interlocked.Increment(ref rejected); return; }
-                if (Send(udp, client, result.Buffer)) Interlocked.Increment(ref replies);
+                // Return SERVFAIL for this question alone. Do not include EDNS options.
+                if (listener == udp) error = "upstream-unavailable";
+                answer = new byte[end];
+                Array.Copy(q, answer, end);
+                answer[2] |= 128;
+                answer[3] = (byte)(130 | (q[3] & 16));
+                answer[10] = answer[11] = 0;
             }
+            if (Send(udp, client, answer)) Interlocked.Increment(ref replies);
         }
         catch (Exception ex) { if (listener == udp) error = ex.GetType().Name; }
-        finally { lock (gate) pending.Remove(up); }
+        finally
+        {
+            lock (gate) pending.Remove(request);
+            request.Dispose();
+        }
     }
 }
 
@@ -436,7 +488,7 @@ public static class DshProxy
                     {
                         if (listener != tcp || !DshAccess.ClientAllowed(bind, remote.Address) || sessions.Count >= 32)
                         { Interlocked.Increment(ref rejected); continue; }
-                        session = new Session(c);
+                        session = new Session(c, new TcpClient());
                         sessions.Add(session);
                     }
                     c = null; // Session now owns the client.
@@ -474,17 +526,127 @@ public static class DshProxy
         return Uri.CheckHostName(host) == UriHostNameType.Dns && host.TrimEnd('.').Contains(".");
     }
 
-    private sealed class Session
+    internal sealed class Request
     {
-        private readonly TcpClient client;
-        private readonly TcpClient upstream = new TcpClient();
+        internal string Host;
+        internal int Port;
+        internal byte[] Header, Buffer;
+        internal int Offset, Count;
+        internal long Length;
+        internal bool Tunnel { get { return Header == null; } }
+    }
+
+    private static bool Token(string value)
+    {
+        foreach (char c in value)
+            if (c < 33 || c > 126 || "()<>@,;:\\\"/[]?={}".IndexOf(c) >= 0) return false;
+        return value.Length > 0;
+    }
+
+    // A plain HTTP connection carries exactly one framed request. Never pass a
+    // pipelined request to an origin selected by an earlier request. CONNECT
+    // switches to an opaque byte stream only after the target has been vetted.
+    internal static async Task<Request> ReadRequest(Stream input)
+    {
+        var data = new byte[32768];
+        int used = 0, end = 0;
+        while (end == 0)
+        {
+            if (used == data.Length) throw new InvalidDataException();
+            int n = await input.ReadAsync(data, used, data.Length - used).ConfigureAwait(false);
+            if (n == 0) return null;
+            int start = Math.Max(used, 3);
+            used += n;
+            for (int i = start; i < used; i++)
+            {
+                if (data[i-3] == 13 && data[i-2] == 10 && data[i-1] == 13 && data[i] == 10)
+                { end = i + 1; break; }
+            }
+        }
+
+        var wire = Encoding.GetEncoding(28591);
+        string[] lines = wire.GetString(data, 0, end - 4).Split(new string[] { "\r\n" }, StringSplitOptions.None);
+        foreach (char c in lines[0]) if (c < 32 || c > 126) throw new InvalidDataException();
+        string[] p = lines[0].Split(' ');
+        var request = new Request { Buffer = data, Offset = end, Count = used - end };
+        Uri uri;
+        if (p.Length != 3 || !Token(p[0]) || (p[2] != "HTTP/1.1" && p[2] != "HTTP/1.0") ||
+            !Target(p[0], p[1], out request.Host, out request.Port, out uri))
+            throw new InvalidDataException();
+
+        var drop = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Host", "Connection", "Content-Length", "Keep-Alive", "Accept-Encoding", "TE"
+        };
+        bool host = false, length = false, transfer = false;
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon <= 0) throw new InvalidDataException();
+            string name = lines[i].Substring(0, colon);
+            if (!Token(name)) throw new InvalidDataException();
+            string value = lines[i].Substring(colon + 1).Trim(' ', '\t');
+            foreach (char c in value) if ((c < 32 && c != '\t') || c == 127) throw new InvalidDataException();
+            switch (name.ToLowerInvariant())
+            {
+                case "host":
+                    if (host || value.Length == 0) throw new InvalidDataException();
+                    host = true;
+                    break;
+                case "content-length":
+                    if (length || !Int64.TryParse(value, System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out request.Length))
+                        throw new InvalidDataException();
+                    length = true;
+                    break;
+                case "connection":
+                case "proxy-connection":
+                    foreach (string part in value.Split(','))
+                    {
+                        string token = part.Trim(' ', '\t');
+                        if (!Token(token)) throw new InvalidDataException();
+                        drop.Add(token);
+                    }
+                    break;
+                case "transfer-encoding": transfer = true; break;
+                case "trailer":
+                case "upgrade": throw new NotSupportedException();
+            }
+        }
+        if ((!host && p[2] == "HTTP/1.1") || (transfer && length) || (uri == null && request.Length != 0))
+            throw new InvalidDataException();
+        // Never infer a request body boundary from EOF or forward an unknown coding.
+        if (transfer) throw new NotSupportedException();
+        if (uri == null) return request;
+
+        var sb = new StringBuilder();
+        sb.Append(p[0]).Append(' ').Append(uri.PathAndQuery).Append(' ').Append(p[2]).Append("\r\n");
+        sb.Append("Host: ").Append(uri.Authority).Append("\r\nConnection: close\r\n");
+        if (length) sb.Append("Content-Length: ").Append(request.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append("\r\n");
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string name = lines[i].Substring(0, lines[i].IndexOf(':'));
+            if (drop.Contains(name) || name.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase)) continue;
+            if (name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
+                sb.Append("User-Agent: ").Append(WinUA);
+            else sb.Append(lines[i]);
+            sb.Append("\r\n");
+        }
+        request.Header = wire.GetBytes(sb.Append("\r\n").ToString());
+        return request;
+    }
+
+    internal sealed class Session
+    {
+        private readonly TcpClient client, upstream;
         private readonly Timer timeout;
         private int closed;
-        private const int IdleMs = 120000, MaxHeader = 32768;
+        private const int IdleMs = 120000;
 
-        internal Session(TcpClient c)
+        internal Session(TcpClient c, TcpClient server)
         {
             client = c;
+            upstream = server;
             timeout = new Timer(delegate { Close(); }, null, 10000, Timeout.Infinite);
         }
 
@@ -502,71 +664,33 @@ public static class DshProxy
             {
                 client.NoDelay = true;
                 NetworkStream cs = client.GetStream();
-                byte[] header = new byte[MaxHeader];
-                int used = 0, end = 0;
-                while (end == 0)
+                Request request = null;
+                string failure = null;
+                try { request = await ReadRequest(cs).ConfigureAwait(false); }
+                catch (InvalidDataException) { failure = "400 Bad Request"; }
+                catch (NotSupportedException) { failure = "501 Not Implemented"; }
+                if (failure != null)
                 {
-                    if (used == MaxHeader) throw new InvalidDataException();
-                    int n = await cs.ReadAsync(header, used, MaxHeader - used).ConfigureAwait(false);
-                    if (n == 0) return;
-                    int start = Math.Max(used, 3);
-                    used += n;
-                    for (int i = start; i < used; i++)
-                    {
-                        if (header[i-3] == 13 && header[i-2] == 10 && header[i-1] == 13 && header[i] == 10)
-                        { end = i + 1; break; }
-                    }
+                    Interlocked.Increment(ref rejected);
+                    byte[] reject = Encoding.ASCII.GetBytes("HTTP/1.1 " + failure + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    await cs.WriteAsync(reject, 0, reject.Length).ConfigureAwait(false);
+                    return;
                 }
-
-                string[] lines = Encoding.ASCII.GetString(header, 0, end).Split(new string[] { "\r\n" }, StringSplitOptions.None);
-                string[] p = lines[0].Split(' ');
-                Uri uri;
-                int port;
-                string host;
-                if (p.Length != 3 || (p[2] != "HTTP/1.1" && p[2] != "HTTP/1.0") ||
-                    !Target(p[0], p[1], out host, out port, out uri))
-                { Interlocked.Increment(ref rejected); return; }
+                if (request == null) return;
 
                 timeout.Change(8000, Timeout.Infinite);
                 // Check the concrete address, then connect to that address without a second lookup.
                 IPAddress literal;
-                IPAddress[] ips = IPAddress.TryParse(host, out literal) ? new IPAddress[] { literal } :
-                    await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+                IPAddress[] ips = IPAddress.TryParse(request.Host, out literal) ? new IPAddress[] { literal } :
+                    await Dns.GetHostAddressesAsync(request.Host).ConfigureAwait(false);
                 IPAddress destination = null;
                 foreach (IPAddress ip in ips)
                     if (DshAccess.AllowedDestination(ip)) { destination = ip; break; }
                 if (destination == null) { Interlocked.Increment(ref rejected); return; }
                 if (closed != 0) return;
-                await upstream.ConnectAsync(destination, port).ConfigureAwait(false);
+                await upstream.ConnectAsync(destination, request.Port).ConfigureAwait(false);
                 upstream.NoDelay = true;
-                NetworkStream us = upstream.GetStream();
-                timeout.Change(IdleMs, Timeout.Infinite);
-                if (uri == null)
-                {
-                    byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
-                    await cs.WriteAsync(ok, 0, ok.Length).ConfigureAwait(false);
-                }
-                else
-                {
-                    var sb = new StringBuilder();
-                    sb.Append(p[0]).Append(' ').Append(uri.PathAndQuery).Append(' ').Append(p[2]).Append("\r\n");
-                    for (int i = 1; i < lines.Length; i++)
-                    {
-                        if (lines[i].Length == 0) continue;
-                        if (lines[i].StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (lines[i].StartsWith("User-Agent:", StringComparison.OrdinalIgnoreCase)) { sb.Append("User-Agent: ").Append(WinUA).Append("\r\n"); continue; }
-                        if (lines[i].StartsWith("Accept-Encoding:", StringComparison.OrdinalIgnoreCase)) continue;
-                        sb.Append(lines[i]).Append("\r\n");
-                    }
-                    sb.Append("\r\n");
-                    byte[] hdr = Encoding.ASCII.GetBytes(sb.ToString());
-                    await us.WriteAsync(hdr, 0, hdr.Length).ConfigureAwait(false);
-                }
-                if (used > end) await us.WriteAsync(header, end, used - end).ConfigureAwait(false);
-                Task send = Copy(cs, us), receive = Copy(us, cs);
-                await Task.WhenAny(send, receive).ConfigureAwait(false);
-                Close();
-                await Task.WhenAll(send, receive).ConfigureAwait(false);
+                await Relay(request).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -579,17 +703,42 @@ public static class DshProxy
             }
         }
 
-        private async Task Copy(Stream from, Stream to)
+        internal async Task Relay(Request request)
+        {
+            NetworkStream cs = client.GetStream(), us = upstream.GetStream();
+            timeout.Change(IdleMs, Timeout.Infinite);
+            if (request.Tunnel)
+            {
+                byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                await cs.WriteAsync(ok, 0, ok.Length).ConfigureAwait(false);
+            }
+            else await us.WriteAsync(request.Header, 0, request.Header.Length).ConfigureAwait(false);
+
+            long remaining = request.Tunnel ? Int64.MaxValue : request.Length;
+            int buffered = (int)Math.Min(remaining, request.Count);
+            if (buffered > 0) await us.WriteAsync(request.Buffer, request.Offset, buffered).ConfigureAwait(false);
+            Task send = Copy(cs, us, upstream.Client, remaining - buffered);
+            Task receive = Copy(us, cs, client.Client, Int64.MaxValue);
+            Task first = await Task.WhenAny(send, receive).ConfigureAwait(false);
+            // A refused HTTP upload can get an early final response. Only abort
+            // on errors or when the complete plain response has already drained.
+            if (first.IsFaulted || (!request.Tunnel && first == receive)) Close();
+            await Task.WhenAll(send, receive).ConfigureAwait(false);
+        }
+
+        private async Task Copy(Stream from, Stream to, Socket destination, long remaining)
         {
             byte[] buffer = new byte[65536];
-            while (true)
+            while (remaining > 0)
             {
-                int n = await from.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                int n = await from.ReadAsync(buffer, 0, (int)Math.Min(remaining, buffer.Length)).ConfigureAwait(false);
                 if (n <= 0) break;
                 await to.WriteAsync(buffer, 0, n).ConfigureAwait(false);
+                remaining -= n;
                 // A large download can have a completely idle upload direction.
                 timeout.Change(IdleMs, Timeout.Infinite);
             }
+            destination.Shutdown(SocketShutdown.Send);
         }
     }
 }

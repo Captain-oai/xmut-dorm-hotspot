@@ -55,6 +55,13 @@ public static class OfflineDhcpTests
         throw new Exception("Invalid configuration accepted");
     }
 
+    static void RejectSnapshot(string dir, string reason)
+    {
+        try { new DshDhcp.Protocol(dir, Index, 0, Dns, now); }
+        catch (InvalidOperationException e) { Check(e.Message == reason, "specific snapshot failure"); return; }
+        throw new Exception("Unsafe lease snapshot accepted");
+    }
+
     public static int Run(string dir)
     {
         string path = Path.Combine(dir, "leases.txt");
@@ -82,6 +89,21 @@ public static class OfflineDhcpTests
         var offer = Receive(discover);
         Check(offer[0] == 2 && offer[7] == 77 && offer[19] == 23 && Option(offer,53) == "02", "offer");
         Check(target.Address.Equals(Ip(255)) && target.Port == 68, "broadcast initial offer");
+        var io = new DshDhcp.DatagramGuard(state);
+        int sent = 0;
+        io.Send(delegate { throw new SocketException((int)SocketError.HostUnreachable); }, offer, target);
+        io.Send(delegate(byte[] b, EndPoint to) { sent++; return b.Length; }, Receive(discover), target);
+        Check(sent == 1 && state.Stats().Contains("transient=1"), "valid reply after transient send error");
+        bool fatal = false;
+        try { io.Send(delegate { throw new SocketException((int)SocketError.NotSocket); }, offer, target); }
+        catch (SocketException ex) { fatal = ex.SocketErrorCode == SocketError.NotSocket; }
+        Check(fatal, "fatal send error surfaces to worker");
+        var down = new SocketException((int)SocketError.NetworkDown);
+        Check(io.Recover(down), "allow a transient interruption");
+        io.Success();
+        int retries = 0;
+        while (retries < 16 && io.Recover(down)) retries++;
+        Check(retries == 7, "persistent network loss escapes retry loop");
         Check(Option(offer,54) == "C0-A8-89-01" && Option(offer,26) == "05-C8", "server and MTU");
         Check(Option(offer,6) == "C0-00-02-35-C6-33-64-35", "two DNS servers");
         Check(Receive(Request(1,2,Ip(23)))[19] != 23 && !File.Exists(path), "temporary reservation");
@@ -89,15 +111,46 @@ public static class OfflineDhcpTests
         Check(Receive(Request(3,1,null,Gateway)) == null, "missing requested address");
         var nak = Receive(Request(3,1,Ip(80),Gateway));
         Check(Option(nak,53) == "06" && nak[19] == 0 && Option(nak,51) == null, "never ACK another IP");
+        // A v1.0.2 snapshot can be empty after the last release. A lock on that
+        // file must not turn an unsuccessful commit into a one-hour ACK.
+        using (File.Open(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            RejectSnapshot(dir, "lease-unavailable");
+            Check(Receive(Request(3,1,Ip(23),Gateway)) == null, "no ACK on failed persistence");
+            Check(Receive(Request(1,2,Ip(23)))[19] != 23, "pending reservation survives commit failure");
+        }
         var ack = Receive(Request(3,1,Ip(23),Gateway));
         Check(Option(ack,53) == "05" && Option(ack,51) == "00-00-0E-10" && ack[19] == 23, "one hour ACK");
+        Check(state.Error == "" && Directory.GetFiles(dir, "*.tmp").Length == 0, "write recovery and temp cleanup");
         var opaque = new byte[] { 2,0,0,0,0,1 };
         Check(Receive(Request(1,2,Ip(23),clientId:opaque))[19] != 23, "client ID distinct from raw MAC");
         Check(Receive(Request(3,2,Ip(23),Gateway))[19] == 0, "occupied address cannot be confirmed");
         string[] lines = File.ReadAllLines(path);
-        Check(lines.Length == 1 && !lines[0].Contains("02-00-00-00-00-01"), "only hashed confirmed leases persisted");
+        Check(lines.Length == 2 && !lines[1].Contains("02-00-00-00-00-01"), "only hashed confirmed leases persisted");
 
+        // A truncated file and a legitimate legacy release have the same
+        // contents. Retain it until any possible lease could have expired.
+        File.WriteAllBytes(path, new byte[0]);
+        RejectSnapshot(dir, "lease-empty-recent");
+        Check(new FileInfo(path).Length == 0, "empty snapshot preserved");
+        File.SetLastWriteTimeUtc(path, now.AddHours(-2));
+        new DshDhcp.Protocol(dir, Index, 0, Dns, now);
+        Check(new FileInfo(path).Length == 0, "legacy empty snapshot accepted after lease window");
+        File.WriteAllLines(path, lines);
         File.AppendAllText(path, "02-00-00-00-00-02 192.168.137.20\r\njunk\r\n");
+        RejectSnapshot(dir, "lease-invalid");
+        Check(File.ReadAllText(path).Contains("junk"), "damaged snapshot retained");
+        File.WriteAllText(path, lines[0] + "\r\n" + lines[1].Replace(" 23 ", " 24 ") + "\r\n");
+        RejectSnapshot(dir, "lease-invalid");
+        File.WriteAllLines(path, new string[] { lines[1], lines[1] });
+        RejectSnapshot(dir, "lease-invalid");
+        File.WriteAllText(path, lines[1].Split(' ')[0] + " 23 " + now.AddHours(5).Ticks + "\r\n");
+        RejectSnapshot(dir, "lease-invalid");
+        File.WriteAllText(path, lines[1] + "\r\ngarbage\r\n");
+        RejectSnapshot(dir, "lease-invalid");
+        File.WriteAllText(path, lines[1].Substring(0, lines[1].Length - 2));
+        RejectSnapshot(dir, "lease-invalid");
+        File.WriteAllText(path, lines[1] + "\r\n"); // legacy snapshot, no checksum
         state = new DshDhcp.Protocol(dir, Index, 0, new string[] { Dns[0] }, now);
         Check(Receive(Request(3,2,Ip(20))) == null, "ignore unconfirmed INIT-REBOOT");
         Check(Receive(Request(3,1,Ip(23)))[19] == 23, "confirmed lease survives reload");
@@ -112,7 +165,7 @@ public static class OfflineDhcpTests
         now = now.AddMinutes(32);
         Check(Receive(Request(1,3,Ip(23)))[19] != 23, "renewal extends and INFORM/foreign release cannot take lease");
         Check(Receive(Request(7,1,server:Gateway,ci:Ip(23)), source:Ip(23)) == null, "release silent");
-        Check(Receive(Request(1,4,Ip(23)))[19] == 23 && File.ReadAllLines(path).Length == 0, "released slot reusable");
+        Check(Receive(Request(1,4,Ip(23)))[19] == 23 && File.ReadAllLines(path).Length == 1, "released slot reusable");
         Receive(Request(3,4,Ip(23),Gateway));
         now = now.AddSeconds(3601);
         state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
@@ -164,6 +217,19 @@ public static class OfflineDhcpTests
         now = now.AddSeconds(20);
         state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
         Check(Receive(Request(1,13,Ip(21)))[19] == 21, "expired conflict ignored on reload");
+        string snapshot = File.ReadAllText(path);
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            bool stopped = false;
+            for (int i = 0; i < 10; i++)
+            {
+                try { Check(Receive(Request(3,13,Ip(21),Gateway)) == null, "never confirm an uncommitted lease"); }
+                catch (IOException) { stopped = true; break; }
+            }
+            Check(stopped && state.Error.StartsWith("lease-"), "persistent write failure reported");
+        }
+        Check(File.ReadAllText(path) == snapshot && Directory.GetFiles(dir, "*.tmp").Length == 0,
+            "prior snapshot intact after repeated write failures");
         return checks;
     }
 }

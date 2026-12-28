@@ -26,6 +26,7 @@ function New-HotspotNetworkState {
         HotspotIndex = $HotspotIndex; UpstreamIndex = $UpstreamIndex
         Gateway = '192.168.137.1'; Subnet = '192.168.137.0/24'; NatName = (Get-HotspotNatName $id)
         Id = $id; Journaled = $false; Services = @()
+        Stage = ''; JournalRaw = ''; UpstreamAlias = ''; UpstreamGuid = ''
         FailedOperation = ''; FailureCode = ''
         Program = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
         Started = $false; Restored = $true; RestoreErrors = @()
@@ -54,6 +55,10 @@ function Assert-HotspotAvailable {
     param($State)
     $existing = @(Get-NetNat -ErrorAction Stop)
     if ($existing.Count) { throw "已有 WinNAT 配置 $($existing.Name -join ', ')。为避免覆盖其他共享，已停止启动。" }
+    Assert-HotspotSubnetAvailable $State
+}
+
+function Assert-HotspotSubnetAvailable($State) {
     # A different, disconnected Wi-Fi Direct adapter may retain a tentative
     # gateway after the previous session. Ignore only explicitly inactive
     # interfaces. An index absent from our snapshot could be a new connection.
@@ -194,7 +199,8 @@ function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$E
         Assert-HotspotAvailable $State
         if (!(Test-HotspotAdapter $State -RequireUp)) { throw '热点网卡已变化，请重新启动热点。' }
         $current = Get-NetIPInterface -InterfaceIndex $State.UpstreamIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
-        if (!$current -or $current.InterfaceAlias -ne $UpstreamAlias -or $current.ConnectionState -ne 'Connected') {
+        if (!$current -or $current.InterfaceAlias -ne $UpstreamAlias -or $current.ConnectionState -ne 'Connected' -or
+            !(Test-HotspotUplinkIdentity $State $current)) {
             throw '宽带连接已变化，请重新启动热点。'
         }
         $owner = Get-HotspotIcsOwner $State $Ports $CheckProxy
@@ -204,6 +210,7 @@ function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$E
         if (!$svc -or $svc.State -ne 'Running' -or $svc.ProcessId -ne $owner -or
             ($svc.Name -and $svc.Name -ne 'SharedAccess')) { throw '系统共享服务已重新启动，请重新确认。' }
         if ($svc.AcceptStop -eq $false) { throw 'Windows 暂不允许停止系统共享服务，请等待系统完成网络切换。' }
+        Save-HotspotRecoveryRecord $State 'PauseIcs'
         try {
             $reply = Invoke-CimMethod -InputObject $svc -MethodName StopService -ErrorAction Stop
         } catch {
@@ -214,6 +221,7 @@ function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$E
         if ($rc -eq 0) {
             # Record this immediately, including when the subsequent wait fails.
             $State.IcsPaused = $true
+            Save-HotspotRecoveryRecord $State 'IcsPaused'
         } elseif ($rc -ne 6) {
             $State.FailureCode = '0x{0:X8}' -f $rc
             switch ($rc) {
@@ -255,8 +263,28 @@ function Resume-HotspotIcs {
 function Test-HotspotAdapter {
     param($State, [switch]$RequireUp)
     $adapter = Get-NetAdapter -InterfaceIndex $State.HotspotIndex -IncludeHidden -ErrorAction Stop
+    if (@($adapter).Count -ne 1 -or !(Test-HotspotWfdAdapter $adapter) -or
+        ($State.NetLuid -and [string]$adapter.NetLuid -cne $State.NetLuid)) { return $false }
     if ($RequireUp -and $adapter.Status -ne 'Up') { return $false }
     return ($adapter.InterfaceGuid -eq $State.HotspotGuid -and $adapter.Name -eq $State.HotspotAlias)
+}
+
+# Some PPP connections are absent from Get-NetAdapter. Capture the interface
+# ID, when available, from the same .NET interface list used by Upstream.ps1.
+function Get-HotspotUplinkGuid([int]$Index, [string]$Alias) {
+    try {
+        foreach ($card in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($card.Name -eq $Alias -and $card.GetIPProperties().GetIPv4Properties().Index -eq $Index) {
+                return ([guid]$card.Id).ToString('B')
+            }
+        }
+    } catch { }
+    return ''
+}
+
+function Test-HotspotUplinkIdentity($State, $Link) {
+    return (@($Link).Count -eq 1 -and $Link.InterfaceAlias -eq $State.UpstreamAlias -and
+        (!$State.UpstreamGuid -or (Get-HotspotUplinkGuid $State.UpstreamIndex $State.UpstreamAlias) -eq $State.UpstreamGuid))
 }
 
 function Get-HotspotAddresses {
@@ -284,6 +312,9 @@ function Add-HotspotRule {
         $options.RemoteAddress = $State.Subnet
     }
     $rule = New-NetFirewallRule @options
+    if (@($rule).Count -ne 1 -or $rule.Name -cne $id) {
+        throw '无法确认新建防火墙规则的归属，已保留配置。'
+    }
     # Undo an invalid response immediately using the just-created object.
     try {
         $bound = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
@@ -306,24 +337,38 @@ function Enable-HotspotNetwork {
     $State.Restored = $false
     try {
         $adapter = Get-NetAdapter -InterfaceIndex $State.HotspotIndex -IncludeHidden -ErrorAction Stop
-        if (-not $adapter.InterfaceGuid -or $adapter.Status -ne 'Up' -or
+        if (@($adapter).Count -ne 1 -or -not $adapter.InterfaceGuid -or !$adapter.Name -or $adapter.Status -ne 'Up' -or
             !(Test-HotspotWfdAdapter $adapter)) {
             throw '热点网卡未就绪，未修改系统网络。'
         }
+        if ($State.HotspotGuid -and $adapter.InterfaceGuid -ne $State.HotspotGuid) {
+            throw '热点网卡已变化，未修改系统网络。请重新启动热点。'
+        }
         $State.HotspotGuid = $adapter.InterfaceGuid
         $State.HotspotAlias = $adapter.Name
-        # Keep the 64-bit identifier intact. Providers that omit it can still
-        # use the original alias-only journal.
+        # Preserve the 64-bit value exactly when present. The GUID and
+        # original alias remain mandatory even if a driver omits NET_LUID.
         if ($adapter.NetLuid) { $State.NetLuid = [string]$adapter.NetLuid }
         $upstream = Get-NetIPInterface -InterfaceIndex $State.UpstreamIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
         $upstreamAlias = $upstream.InterfaceAlias
+        if (@($upstream).Count -ne 1 -or !$upstreamAlias -or $upstream.ConnectionState -ne 'Connected') {
+            throw '上联网卡已断开，请检查宽带后重新启动热点。'
+        }
+        if ($State.UpstreamAlias -and $upstreamAlias -ne $State.UpstreamAlias) {
+            throw '宽带连接已变化，未修改系统网络。请重新启动热点。'
+        }
+        $State.UpstreamAlias = $upstreamAlias
+        $State.UpstreamGuid = Get-HotspotUplinkGuid $State.UpstreamIndex $upstreamAlias
+        $State.Services = @('DHCP')
+        if ($EnableDns) { $State.Services += 'DNS' }
+        if ($EnableProxy) { $State.Services += 'Proxy' }
         Assert-HotspotAvailable $State
         $ports = @(67)
         if ($EnableDns) { $ports += 53 }
         $icsOwner = Get-HotspotIcsOwner $State $ports $EnableProxy.IsPresent
         if ($icsOwner -and !$AllowIcsPause) {
             if (!$ConfirmIcsPause) {
-                throw '系统共享占用热点端口。请双击 Hotspot.cmd 从窗口启动，确认其他设备不依赖共享后可仅本次允许暂停。'
+                throw '系统共享占用热点端口。请双击 XMUT-hotspot.exe 从窗口启动，确认其他设备不依赖共享后可仅本次允许暂停。'
             }
             $decision = & $ConfirmIcsPause
             if ($decision -isnot [bool] -or !$decision) { throw '未同意临时暂停系统共享，已取消启动热点。' }
@@ -334,17 +379,31 @@ function Enable-HotspotNetwork {
         }
         if (-not (Test-HotspotAdapter $State -RequireUp)) { throw '热点网卡已变化，请重新启动热点。' }
         # One-way migration. Never re-open the old machine-wide exceptions.
-        foreach ($old in $legacy) {
-            Disable-NetFirewallRule -PolicyStore PersistentStore -Name $old.Name -ErrorAction Stop
-            Write-Warning "已禁用旧版全局规则 $($old.DisplayName)，退出热点时不会重新开放。"
+        if ($legacy.Count) {
+            Save-HotspotRecoveryRecord $State 'Legacy'
+            foreach ($old in Get-HotspotLegacyRules) {
+                if ($old.Name -cnotin $legacy.Name) { throw '旧版防火墙规则已变化，请先核对。' }
+                Disable-NetFirewallRule -PolicyStore PersistentStore -Name $old.Name -ErrorAction Stop
+                Write-Warning "已禁用旧版全局规则 $($old.DisplayName)，退出热点时不会重新开放。"
+            }
         }
+        Assert-HotspotAvailable $State
         $gateway = Get-HotspotAddresses $State | Where-Object { $_.IPAddress -eq $State.Gateway }
         if (-not $gateway) {
             $link = Get-NetIPInterface -InterfaceIndex $State.HotspotIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
+            if ($link.InterfaceAlias -ne $State.HotspotAlias -or $link.Dhcp -notin 'Enabled','Disabled' -or
+                !(Test-HotspotAdapter $State -RequireUp)) { throw '无法确认热点网卡或原地址设置，未修改。' }
             # New-NetIPAddress can disable DHCP even if DAD later fails.
             $State.RestoreDhcp = $link.Dhcp -eq 'Enabled'
+            try { Save-HotspotRecoveryRecord $State 'Address' }
+            catch {
+                # No provider call was made. Do not touch DHCP on rollback.
+                $State.RestoreDhcp = $false
+                throw
+            }
             New-NetIPAddress -InterfaceIndex $State.HotspotIndex -AddressFamily IPv4 -IPAddress $State.Gateway -PrefixLength 24 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
             $State.AddressAdded = $true
+            Save-HotspotRecoveryRecord $State 'AddressAdded'
         }
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             $gateway = Get-HotspotAddresses $State | Where-Object {
@@ -354,12 +413,7 @@ function Enable-HotspotNetwork {
             Start-Sleep -Milliseconds 250
         }
         if (-not $gateway) { throw '热点网关地址未通过检查，可能存在地址冲突。' }
-        # Write intent first. The unpredictable NAT name also identifies the
-        # narrow crash window before New-NetNat returns its instance ID.
-        $State.Services = @('DHCP')
-        if ($EnableDns) { $State.Services += 'DNS' }
-        if ($EnableProxy) { $State.Services += 'Proxy' }
-        Save-HotspotRecoveryRecord $State
+        Save-HotspotRecoveryRecord $State 'Nat'
         Assert-HotspotAvailable $State
         # Do not retry with an unrelated name or attach to an existing NAT.
         try {
@@ -378,9 +432,13 @@ function Enable-HotspotNetwork {
             }
             throw "Windows 创建共享网络失败（New-NetNat）。$reason"
         }
+        if (@($nat).Count -ne 1 -or [string]::IsNullOrWhiteSpace($nat.InstanceID) -or $nat.Name -cne $State.NatName -or
+            $nat.InternalIPInterfaceAddressPrefix -cne $State.Subnet) {
+            throw '无法确认新建 WinNAT 的归属，已保留配置。'
+        }
         $State.NatInstance = [string]$nat.InstanceID
         $State.NatCreated = $true
-        Save-HotspotRecoveryRecord $State
+        Save-HotspotRecoveryRecord $State 'NatCreated'
         # The provider can return before the network becomes active.
         for ($n=0; !$nat.Active -and $n -lt 12; $n++) {
             Start-Sleep -Milliseconds 250
@@ -393,14 +451,28 @@ function Enable-HotspotNetwork {
         if (-not $nat.Active) { throw 'WinNAT 未及时激活，请检查系统共享组件后重试。' }
         foreach ($index in @($State.HotspotIndex, $State.UpstreamIndex)) {
             $link = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
+            if ($index -eq $State.HotspotIndex) {
+                if ($link.InterfaceAlias -ne $State.HotspotAlias -or !(Test-HotspotAdapter $State -RequireUp)) {
+                    throw '热点网卡已变化，未修改转发。'
+                }
+                $stage = 'ForwardHotspot'
+            } else {
+                if ($link.ConnectionState -ne 'Connected' -or !(Test-HotspotUplinkIdentity $State $link)) {
+                    throw '宽带连接已变化，未修改转发。'
+                }
+                $stage = 'ForwardUpstream'
+            }
             if ($link.Forwarding -eq 'Disabled') {
+                Save-HotspotRecoveryRecord $State $stage
                 Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -Forwarding Enabled -ErrorAction Stop
                 $State.ForwardingChanges[$index] = $link.InterfaceAlias
             } elseif ($link.Forwarding -ne 'Enabled') { throw "无法确认网卡 $index 的 IPv4 转发状态。" }
         }
+        Save-HotspotRecoveryRecord $State 'Rules'
         Add-HotspotRule $State 'DHCP' 'UDP' 67
         if ($EnableDns) { Add-HotspotRule $State 'DNS' 'UDP' 53 }
         if ($EnableProxy) { Add-HotspotRule $State 'Proxy' 'TCP' 8080 }
+        Save-HotspotRecoveryRecord $State 'Ready'
     } catch {
         Restore-HotspotNetwork -State $State
         throw
@@ -439,11 +511,12 @@ function Restore-HotspotNetwork {
                 $State.ForwardingChanges.Remove($index)
                 continue
             }
-            if ($link.InterfaceAlias -ne $State.ForwardingChanges[$index] -or
+            if (@($link).Count -ne 1 -or $link.InterfaceAlias -ne $State.ForwardingChanges[$index] -or
+                ($index -eq $State.UpstreamIndex -and !(Test-HotspotUplinkIdentity $State $link)) -or
                 ($index -eq $State.HotspotIndex -and -not (Test-HotspotAdapter $State))) { throw '网卡身份变化，未修改转发。' }
             if ($link.Forwarding -eq 'Enabled') {
                 Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -Forwarding Disabled -ErrorAction Stop
-            }
+            } elseif ($link.Forwarding -ne 'Disabled') { throw '无法确认当前转发状态，未修改。' }
             $State.ForwardingChanges.Remove($index)
         } catch { $State.RestoreErrors += "IPv4 转发 $index $($_.Exception.Message)" }
     }
@@ -453,13 +526,17 @@ function Restore-HotspotNetwork {
             if ($State.AddressAdded) {
                 $gateway = Get-HotspotAddresses $State | Where-Object { $_.IPAddress -eq $State.Gateway }
                 if ($gateway) {
-                    if ($gateway.PrefixLength -ne 24) { throw '热点地址前缀已改变，未移除。' }
+                    if (@($gateway).Count -ne 1 -or $gateway.PrefixLength -ne 24 -or
+                        ($gateway.PrefixOrigin -and $gateway.PrefixOrigin -ne 'Manual')) { throw '热点地址配置已改变，未移除。' }
                     Remove-NetIPAddress -InterfaceIndex $State.HotspotIndex -AddressFamily IPv4 -IPAddress $State.Gateway -PrefixLength 24 -PolicyStore ActiveStore -Confirm:$false -ErrorAction Stop
                 }
                 $State.AddressAdded = $false
             }
             if ($State.RestoreDhcp) {
                 $link = Get-NetIPInterface -InterfaceIndex $State.HotspotIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
+                if ($link.InterfaceAlias -ne $State.HotspotAlias -or $link.Dhcp -notin 'Enabled','Disabled' -or !(Test-HotspotAdapter $State)) {
+                    throw '网卡身份或设置已变化，未修改 DHCP。'
+                }
                 if ($link.Dhcp -eq 'Disabled') {
                     if (Get-HotspotAddresses $State | Where-Object { $_.IPAddress -notlike '169.254.*' }) { throw '网卡已有新地址，未修改 DHCP。' }
                     Set-NetIPInterface -InterfaceIndex $State.HotspotIndex -AddressFamily IPv4 -PolicyStore ActiveStore -Dhcp Enabled -ErrorAction Stop
@@ -474,9 +551,9 @@ function Restore-HotspotNetwork {
             $State.IcsPaused = $false
         } catch { $State.RestoreErrors += "系统共享 $($_.Exception.Message)" }
     }
-    if ($State.Journaled -and !$State.NatCreated -and !$State.Rules.Count) {
+    if ($State.Journaled -and !$State.RestoreErrors.Count) {
         try {
-            Clear-HotspotRecoveryRecord $State.Id
+            Clear-HotspotRecoveryRecord $State.Id $State.JournalRaw
             $State.Journaled = $false
         } catch { $State.RestoreErrors += "恢复记录 $($_.Exception.Message)" }
     }
