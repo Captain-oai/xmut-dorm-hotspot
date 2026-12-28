@@ -3,6 +3,7 @@ name: tests
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
 
 permissions:
@@ -19,6 +20,10 @@ jobs:
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1 -SkipLayout
 
-      - name: Build local bundle
+      - name: Recompile launcher and verify both candidate archives
         shell: powershell
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory "$env:RUNNER_TEMP\pppoe-hotspot-dist"
+        run: |
+          $build = @{OutputDirectory = "$env:RUNNER_TEMP\pppoe-hotspot-dist"}
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $build.Tag = $env:GITHUB_REF_NAME }
+          & .\Build-StudentBundle.ps1 @build
+          & .\tests\Test-Bundle.ps1 @build

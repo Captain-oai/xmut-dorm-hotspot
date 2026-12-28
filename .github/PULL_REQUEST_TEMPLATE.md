@@ -6,6 +6,7 @@
 
 - [ ] 已运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1`
 - [ ] 涉及真实网络/无线硬件的改动已说明测试环境与结果
+- [ ] 如为发版候选，已核对 ZIP 哈希并附上两台不同无线芯片与驱动的 Windows 11 电脑的实测记录，缺测项已标明
 - [ ] 未包含日志、抓包、ZIP、配置文件或个人信息
 
 ## 备注
