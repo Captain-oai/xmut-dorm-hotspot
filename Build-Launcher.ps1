@@ -23,7 +23,7 @@ if ($metadata -cnotmatch 'AssemblyInformationalVersion\("([0-9]+\.[0-9]+\.[0-9]+
     throw 'No launcher product version found.'
 }
 $version = $Matches[1]
-if ($Tag -and $Tag -cne "v$version") { throw "Tag mismatch: $Tag vs launcher v$version" }
+if ($Tag -and ($Tag -creplace '-rc\.[1-9][0-9]*\z', '') -cne "v$version") { throw "Tag mismatch: $Tag vs launcher v$version" }
 foreach ($field in 'AssemblyVersion','AssemblyFileVersion') {
     if (!$metadata.Contains($field + '("' + $version + '.0")')) { throw "$field mismatch: expected $version.0" }
 }

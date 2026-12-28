@@ -42,8 +42,8 @@ if ((Test-Path -LiteralPath $manifest) -or (Test-Path -LiteralPath $zip) -or (Te
 $title = [IO.File]::ReadAllText((Join-Path $base 'win/Hotspot.xaml'))
 if ($title -cnotmatch 'Title="[^"]*PPPoE Hotspot (v[0-9]+\.[0-9]+\.[0-9]+)"') { throw 'Missing panel version' }
 $panelTag = $Matches[1]
-if ($Tag -and $Tag -cne $panelTag) { throw "Tag mismatch: $Tag vs panel $panelTag" }
-$Tag = $panelTag
+if (!$Tag) { $Tag = $panelTag }
+if (($Tag -creplace '-rc\.[1-9][0-9]*\z', '') -cne $panelTag) { throw "Tag mismatch: $Tag vs panel $panelTag" }
 $contents = @{}
 $checks = @(
     '(?i)(?:[a-z]:[\\/]+Users[\\/]|[\\/]+home[\\/]|@(?:gmail|qq|outlook)\.com)',
@@ -61,8 +61,8 @@ foreach ($file in $all) {
     if ($file -notlike '*.png' -and $file -notlike '*.exe' -and $file -notlike '*.ico') {
         $text = [Text.Encoding]::UTF8.GetString($bytes)
         if ($file -in 'README.md','README.en.md','MAINTAINERS.md','CHANGELOG.md') {
-            if ($text -cnotmatch '\bv[0-9]+\.[0-9]+\.[0-9]+\b' -or $Matches[0] -cne $Tag) {
-                throw "Version mismatch in $file (expected $Tag)"
+            if ($text -cnotmatch '\bv[0-9]+\.[0-9]+\.[0-9]+\b' -or $Matches[0] -cne $panelTag) {
+                throw "Version mismatch in $file (expected $panelTag)"
             }
         }
         $scan = $text

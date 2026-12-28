@@ -132,7 +132,7 @@ Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias, IPAddress, 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-Launcher.ps1
 ```
 
-制作候选包时，从待审核代码生成两个 ZIP。正式 tag 构建时将命令中的版本换成实际标签。打包脚本始终从源码编译启动器，忽略目录中已有的 EXE，并将许可证按原始字节打包。
+制作候选包时，从待审核代码生成两个 ZIP。将两条命令中的版本换成实际标签。候选标签可使用 `v1.0.3-rc.1` 格式，序号从 1 开始且不带前导零。面板、启动器和文档仍使用基础版本。打包脚本始终从源码编译启动器，忽略目录中已有的 EXE，并将许可证按原始字节打包。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-StudentBundle.ps1 -OutputDirectory .\dist -Tag v1.0.3

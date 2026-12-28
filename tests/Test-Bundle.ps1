@@ -10,22 +10,27 @@ $root = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $OutputDirectory 'pppoe-hotspot/XMUT-hotspot.exe'
 $info = (Get-Item -LiteralPath $launcher).VersionInfo
 if (!$Tag) { $Tag = 'v' + $info.ProductVersion }
-if ($Tag -cnotmatch '\Av([0-9]+\.[0-9]+\.[0-9]+)\z' -or
+if ($Tag -cnotmatch '\Av([0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.[1-9][0-9]*)?\z' -or
     $info.ProductVersion -cne $Matches[1] -or $info.FileVersion -cne ($Matches[1] + '.0')) {
     throw "Launcher version does not match $Tag"
 }
 $panel = [IO.File]::ReadAllText((Join-Path $root 'win/Hotspot.xaml'))
-if (!$panel.Contains('PPPoE Hotspot ' + $Tag + '"')) { throw 'Panel version mismatch' }
+$productTag = 'v' + $info.ProductVersion
+if (!$panel.Contains('PPPoE Hotspot ' + $productTag + '"')) { throw 'Panel version mismatch' }
 
 # Reject a mismatched candidate before creating files or invoking the compiler.
 $probe = Join-Path $OutputDirectory ([Guid]::NewGuid().ToString('N'))
-try {
-    & (Join-Path $root 'Build-StudentBundle.ps1') -OutputDirectory $probe -Tag 'v0.0.0-invalid'
-    throw 'Unexpected success on tag mismatch'
-} catch {
-    if ($_.Exception.Message -notlike 'Tag mismatch:*') { throw }
+foreach ($bad in 'v0.0.0-invalid','v0.0.0-rc.1',"$productTag-rc.0","$productTag-rc.01","$productTag-rc.1.extra","$productTag-RC.1") {
+    foreach ($script in 'Build-StudentBundle.ps1','Build-Launcher.ps1') {
+        try {
+            & (Join-Path $root $script) $probe -Tag $bad
+            throw "$script accepted $bad"
+        } catch {
+            if ($_.Exception.Message -notlike 'Tag mismatch:*') { throw }
+        }
+        if (Test-Path -LiteralPath $probe) { throw 'Tag mismatch created output' }
+    }
 }
-if (Test-Path -LiteralPath $probe) { throw 'Tag mismatch created output' }
 
 function Assert-BundleHash($Archive, [string]$EntryName, [string]$ExpectedPath) {
     $entry = $Archive.GetEntry($EntryName)
@@ -53,7 +58,9 @@ foreach ($kind in 'Windows','Source') {
             Assert-BundleHash $archive "PPPoE-Hotspot/$entry" (Join-Path $root $entry)
         }
         if ($kind -eq 'Source') {
-            Assert-BundleHash $archive 'PPPoE-Hotspot/win/Launcher.cs' (Join-Path $root 'win/Launcher.cs')
+            foreach ($entry in 'win/Launcher.cs','.github/workflows/tests.yml','.github/ISSUE_TEMPLATE/bug_report.md','.github/PULL_REQUEST_TEMPLATE.md') {
+                Assert-BundleHash $archive "PPPoE-Hotspot/$entry" (Join-Path $root $entry)
+            }
         }
     } finally { $archive.Dispose() }
 }
