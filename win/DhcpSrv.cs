@@ -224,9 +224,10 @@ public static class DshDhcp
         private const int ConflictSeconds = 600;
         private readonly int _index, _mtu;
         private readonly byte[] _dns;
-        private readonly string _file;
+        private readonly string _file, _declines;
         private readonly object _gate = new object();
         private readonly Slot[] _pool = new Slot[Last + 1];
+        private readonly long[] _declinedUntil = new long[Last + 1];
         private long _requests, _offers, _acks, _naks;
         internal long TransientErrors;
         private int _writeFailures;
@@ -243,7 +244,9 @@ public static class DshDhcp
         internal Protocol(string dir, DateTime now)
         {
             _file = Path.Combine(dir, "leases.txt");
-            Load(now);
+            _declines = Path.Combine(dir, "leases.declines.txt");
+            Load(now, false);
+            Load(now, true);
         }
 
         internal Protocol(string dir, int index, int mtu, string[] dns, DateTime now) : this(dir, now)
@@ -291,14 +294,15 @@ public static class DshDhcp
                 return "#v1 " + BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(body))).Replace("-", "");
         }
 
-        private void Load(DateTime now)
+        private void Load(DateTime now, bool conflictsOnly)
         {
+            string file = conflictsOnly ? _declines : _file;
             // File.Exists also returns false for access errors. Only a genuinely
             // missing snapshot permits starting with a new pool.
             string body;
             try
             {
-                using (var stream = new FileStream(_file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
                 using (var reader = new StreamReader(stream, Encoding.ASCII, false))
                 {
                     if (stream.Length > 32768) throw new InvalidOperationException("lease-invalid");
@@ -306,7 +310,8 @@ public static class DshDhcp
                     // release from v1.0.2. Never guess while a lease can be live.
                     if (stream.Length == 0)
                     {
-                        DateTime written = File.GetLastWriteTimeUtc(_file);
+                        if (conflictsOnly) throw new InvalidOperationException("lease-invalid");
+                        DateTime written = File.GetLastWriteTimeUtc(file);
                         if (written <= DateTime.FromFileTimeUtc(0) || written > now.AddSeconds(-LeaseSeconds))
                             throw new InvalidOperationException("lease-empty-recent");
                         return;
@@ -331,6 +336,7 @@ public static class DshDhcp
                     throw new InvalidOperationException("lease-invalid");
                 body = body.Substring(split + 1);
             }
+            else if (conflictsOnly) throw new InvalidOperationException("lease-invalid");
             var keys = new HashSet<string>();
             using (var reader = new StringReader(body))
             for (string line; (line = reader.ReadLine()) != null; )
@@ -341,26 +347,54 @@ public static class DshDhcp
                 // "-" marks a temporarily unavailable address with no owner.
                 fields[0] = fields[0].ToUpperInvariant();
                 bool conflict = fields[0] == "-";
-                if (fields.Length != 3 ||
+                if (fields.Length != 3 || (conflictsOnly && !conflict) ||
                     !Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out host) ||
                     host < First || host > Last ||
                     !Int64.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out ticks) ||
                     ticks <= 0 || ticks > now.AddSeconds(conflict ? ConflictSeconds : LeaseSeconds).Ticks ||
                     (!conflict && (fields[0].Length != 64 || !Array.TrueForAll(fields[0].ToCharArray(), Uri.IsHexDigit))))
                     throw new InvalidOperationException("lease-invalid");
+                // A failed DECLINE leaves the old owner on disk. Even when
+                // quarantine has expired, discard the lease granted before
+                // the report, never a newer lease issued after it.
+                if (conflictsOnly)
+                {
+                    if (_declinedUntil[host] != 0) throw new InvalidOperationException("lease-invalid");
+                    _declinedUntil[host] = ticks;
+                    Slot prior = _pool[host];
+                    if (prior != null && prior.Confirmed && prior.Expires.Ticks <=
+                        ticks + (LeaseSeconds - ConflictSeconds) * TimeSpan.TicksPerSecond)
+                        _pool[host] = null;
+                }
                 if (ticks <= now.Ticks) continue;
-                if (_pool[host] != null || (!conflict && !keys.Add(fields[0])))
+                if ((!conflictsOnly && _pool[host] != null) || (!conflict && !keys.Add(fields[0])))
                     throw new InvalidOperationException("lease-invalid");
                 _pool[host] = new Slot { Key = conflict ? null : fields[0], Confirmed = !conflict,
                     Expires = new DateTime(ticks, DateTimeKind.Utc) };
             }
         }
 
-        private bool Save(DateTime now)
+        private bool Save(DateTime now, bool decline = false)
+        {
+            if (TryWrite(now, false))
+            {
+                Error = "";
+                _writeFailures = 0;
+                return true;
+            }
+            // Do not resurrect a declined lease on restart if leases.txt was
+            // locked. Preserve all live conflicts, even on the last retry.
+            if (decline && !TryWrite(now, true)) throw new IOException(Error);
+            if (++_writeFailures >= 8) throw new IOException("lease-write-failed");
+            return false;
+        }
+
+        private bool TryWrite(DateTime now, bool conflictsOnly)
         {
             // Never leave a partially written snapshot on power loss. No MACs or
             // client identifiers are written verbatim. Offers stay in memory.
-            string tmp = _file + "." + Path.GetRandomFileName() + ".tmp";
+            string file = conflictsOnly ? _declines : _file;
+            string tmp = file + "." + Path.GetRandomFileName() + ".tmp";
             bool created = false;
             try
             {
@@ -368,7 +402,15 @@ public static class DshDhcp
                 for (int i = First; i <= Last; i++)
                 {
                     Slot s = _pool[i];
-                    if (s != null && (s.Confirmed || s.Conflict) && s.Expires > now)
+                    if (conflictsOnly)
+                    {
+                        // Retain the revocation until even the most recent
+                        // pre-DECLINE lease on disk must have expired.
+                        if (s != null && s.Conflict) _declinedUntil[i] = s.Expires.Ticks;
+                        if (_declinedUntil[i] > now.Ticks - (LeaseSeconds - ConflictSeconds) * TimeSpan.TicksPerSecond)
+                            records.AppendFormat(CultureInfo.InvariantCulture, "- {0} {1}\r\n", i, _declinedUntil[i]);
+                    }
+                    else if (s != null && (s.Confirmed || s.Conflict) && s.Expires > now)
                         records.AppendFormat(CultureInfo.InvariantCulture, "{0} {1} {2}\r\n", s.Key ?? "-", i, s.Expires.Ticks);
                 }
                 string body = records.ToString();
@@ -379,11 +421,9 @@ public static class DshDhcp
                     stream.Write(snapshot, 0, snapshot.Length);
                     stream.Flush(true);
                 }
-                if (File.Exists(_file)) File.Replace(tmp, _file, null);
-                else File.Move(tmp, _file);
+                if (File.Exists(file)) File.Replace(tmp, file, null);
+                else File.Move(tmp, file);
                 created = false;
-                Error = "";
-                _writeFailures = 0;
                 return true;
             }
             catch (IOException) { Error = "lease-write-failed"; }
@@ -397,7 +437,6 @@ public static class DshDhcp
                     catch (UnauthorizedAccessException) { Error = "lease-temp-cleanup-denied"; }
                 }
             }
-            if (++_writeFailures >= 8) throw new IOException("lease-write-failed");
             return false;
         }
 
@@ -505,7 +544,7 @@ public static class DshDhcp
                     if (known != 0 && known == want && _pool[known].Confirmed)
                     {
                         _pool[known] = new Slot { Expires = now.AddSeconds(ConflictSeconds) };
-                        Save(now);
+                        Save(now, decline: true);
                     }
                     return null;
                 }

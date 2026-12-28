@@ -62,6 +62,12 @@ public static class OfflineDhcpTests
         throw new Exception("Unsafe lease snapshot accepted");
     }
 
+    static bool NoTempFiles(string dir)
+    {
+        // Windows filter drivers may briefly list a delete-pending entry.
+        return SpinWait.SpinUntil(delegate { return Directory.GetFiles(dir, "*.tmp").Length == 0; }, 2000);
+    }
+
     public static int Run(string dir)
     {
         string path = Path.Combine(dir, "leases.txt");
@@ -121,7 +127,7 @@ public static class OfflineDhcpTests
         }
         var ack = Receive(Request(3,1,Ip(23),Gateway));
         Check(Option(ack,53) == "05" && Option(ack,51) == "00-00-0E-10" && ack[19] == 23, "one hour ACK");
-        Check(state.Error == "" && Directory.GetFiles(dir, "*.tmp").Length == 0, "write recovery and temp cleanup");
+        Check(state.Error == "" && NoTempFiles(dir), "write recovery and temp cleanup");
         var opaque = new byte[] { 2,0,0,0,0,1 };
         Check(Receive(Request(1,2,Ip(23),clientId:opaque))[19] != 23, "client ID distinct from raw MAC");
         Check(Receive(Request(3,2,Ip(23),Gateway))[19] == 0, "occupied address cannot be confirmed");
@@ -228,8 +234,74 @@ public static class OfflineDhcpTests
             }
             Check(stopped && state.Error.StartsWith("lease-"), "persistent write failure reported");
         }
-        Check(File.ReadAllText(path) == snapshot && Directory.GetFiles(dir, "*.tmp").Length == 0,
+        Check(File.ReadAllText(path) == snapshot && NoTempFiles(dir),
             "prior snapshot intact after repeated write failures");
+
+        // A locked leases.txt must not resurrect an acknowledged lease after
+        // a DECLINE. One lease will expire during quarantine, another after it.
+        string declines = Path.Combine(dir, "leases.declines.txt");
+        Check(!File.Exists(declines), "normal saves need no fallback");
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Receive(Request(1,14,Ip(23)));
+        Check(Receive(Request(3,14,Ip(23),Gateway))[19] == 23, "lease before failed DECLINE save");
+        now = now.AddSeconds(3540);
+        Receive(Request(1,15,Ip(24)));
+        Receive(Request(3,15,Ip(24),Gateway));
+        Receive(Request(1,16,Ip(25)));
+        Receive(Request(3,16,Ip(25),Gateway));
+        snapshot = File.ReadAllText(path);
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Check(Receive(Request(4,14,Ip(23),Gateway)) == null && state.Error.StartsWith("lease-"),
+                "failed DECLINE save visible and silent");
+            Check(Receive(Request(1,14,Ip(23)))[19] != 23, "conflict retained in memory");
+            now = now.AddSeconds(5);
+            Receive(Request(4,14,Ip(23),Gateway)); // duplicate must not extend quarantine
+            for (int i = 0; i < 6; i++) Receive(Request(3,16,Ip(25)));
+            bool stopped = false;
+            try { Receive(Request(4,15,Ip(24),Gateway)); }
+            catch (IOException) { stopped = true; }
+            Check(stopped, "eighth failed write stops worker after recording second conflict");
+            RejectSnapshot(dir, "lease-unavailable");
+        }
+        Check(File.ReadAllText(path) == snapshot, "locked lease snapshot preserved");
+        string[] fallback = File.ReadAllLines(declines);
+        Check(fallback.Length == 3 && fallback[1].StartsWith("- 23 ") && fallback[2].StartsWith("- 24 "),
+            "only conflicts in fallback");
+        File.AppendAllText(declines, "junk\r\n");
+        RejectSnapshot(dir, "lease-invalid");
+        File.WriteAllLines(declines, fallback);
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(3,14,Ip(23))) == null && Receive(Request(3,15,Ip(24))) == null,
+            "restart must not renew either declined lease");
+        Check(Receive(Request(1,14,Ip(23)))[19] != 23, "restart must not offer old address to owner");
+        Check(Receive(Request(1,16,Ip(26)))[19] == 25, "unrelated lease preserved");
+        now = now.AddSeconds(56);
+        Check(Receive(Request(1,17,Ip(23)))[19] != 23, "quarantine outlives old lease after restart");
+        now = now.AddSeconds(539);
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(1,18,Ip(23)))[19] == 23 && Receive(Request(1,19,Ip(24)))[19] != 24,
+            "recovered conflicts expire independently");
+        now = now.AddSeconds(5);
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            Receive(Request(4,16,Ip(25),Gateway));
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(3,15,Ip(24))) == null, "later failed save must not resurrect a still-unexpired old lease");
+        Check(Receive(Request(1,16,Ip(25)))[19] != 25, "later failed save preserves the new conflict");
+        Check(Receive(Request(1,20,Ip(24)))[19] == 24, "expired conflict releases the declined lease");
+        Check(Receive(Request(3,20,Ip(24),Gateway))[19] == 24, "normal persistence recovers");
+        state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        Check(Receive(Request(3,20,Ip(24)))[19] == 24, "expired fallback cannot cancel a newer lease");
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(declines, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            bool stopped = false;
+            try { Receive(Request(4,20,Ip(24),Gateway)); }
+            catch (IOException) { stopped = true; }
+            Check(stopped && state.Error.StartsWith("lease-") && NoTempFiles(dir),
+                "stop immediately if neither snapshot is writable");
+        }
         return checks;
     }
 }
@@ -242,6 +314,8 @@ try {
     Write-Output "DHCP offline checks passed ($count)"
 }
 finally {
+    $declines = Join-Path $folder 'leases.declines.txt'
+    if (Test-Path -LiteralPath $declines -PathType Leaf) { Remove-Item -LiteralPath $declines -Force }
     $lease = Join-Path $folder 'leases.txt'
     if (Test-Path -LiteralPath $lease -PathType Leaf) { Remove-Item -LiteralPath $lease -Force }
     # File.Replace can leave a delete-pending entry briefly on some filter drivers.

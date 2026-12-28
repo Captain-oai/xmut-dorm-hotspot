@@ -91,7 +91,7 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\win\Activate-Hots
 - `win/Activate-Hotspot.ps1` 负责阶段切换、回收和两分钟重连窗口。`Wireless.ps1` 和 `WifiRadio.cs` 检查无线开关和发布状态。只匹配本次时间段、同名热点的 WLAN 事件 8007。启动失败和清理失败分别保留。
 - `win/Upstream.ps1` 和 `RasBroadband.cs` 识别 PPPoE 与默认路由。`NetworkState.ps1` 管理系统共享、网关、WinNAT、转发和防火墙。单次授权匹配会话与请求编号，超时、取消或出口变化需重试。不要移除确认后的复查。
 - `win/Recovery.ps1` 和 `win/RecoveryRules.ps1` 负责核对上次会话及其临时资源。恢复记录由管理员进程写入 64 位注册表视图 `HKLM\SOFTWARE\PPPoE-Hotspot\Recovery` 的 `Pending` 值。不要手动编辑、复制或上传该值。程序不安装常驻清理服务。
-- `win/DhcpSrv.cs` 分配 IPv4 地址。发射前和监听前分别核对租约，锁定、格式异常或校验失败时保留原文件。最近一小时写入的零字节文件与意外截断无法区分，需等旧租约到期。新版空池包含校验头。单次可恢复的 UDP 错误只影响该包。确认租约前必须持久化成功，连续写入失败会停止分配。`NetAux.cs` 提供可选 DNS 与 HTTP 代理，`WifiQr.cs` 在本机生成二维码。
+- `win/DhcpSrv.cs` 分配 IPv4 地址。发射前和监听前分别核对租约，锁定、格式异常或校验失败时保留原文件。最近一小时写入的零字节文件与意外截断无法区分，需等旧租约到期。新版空池包含校验头。单次可恢复的 UDP 错误只影响该包。确认租约前必须持久化成功，连续写入失败会停止分配。已确认的客户端报告地址冲突时，若主租约文件写入失败，程序会将冲突地址编号和隔离截止时间另存到 `leases.declines.txt`，重启后仍按原定的十分钟隔离。两处都写失败时会停止分配，此时重启无法保证保留这次冲突，请先排查存储故障。`NetAux.cs` 提供可选 DNS 与 HTTP 代理，`WifiQr.cs` 在本机生成二维码。
 - `Test-Preflight.ps1`、`Test-Publisher.ps1`、`Test-Session.ps1` 分别覆盖只读冲突判断、延迟上线与多网卡归属、默认与可选服务编排和拔卡退出。`Test-NetAux.ps1` 只在回环地址上模拟 DNS 和 HTTP 会话，测试不会请求外网。
 - 本地状态目录为 `%LOCALAPPDATA%\PPPoE-Hotspot`。`events.log` 记录时间、阶段和故障码，`state.json` 含最后一次状态和详细提示，可能涉及本机信息。反馈前只提取必要内容并遮挡隐私。
 
