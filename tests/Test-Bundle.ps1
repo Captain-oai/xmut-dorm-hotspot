@@ -32,14 +32,12 @@ foreach ($bad in 'v0.0.0-invalid','v0.0.0-rc.1',"$productTag-rc.0","$productTag-
     }
 }
 
-function Assert-BundleHash($Archive, [string]$EntryName, [string]$ExpectedPath) {
-    $entry = $Archive.GetEntry($EntryName)
-    if (!$entry) { throw "Missing entry: $EntryName" }
+function Assert-BundleHash($Entry, [string]$ExpectedPath) {
     $stream = $entry.Open()
     try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
     finally { $stream.Dispose() }
     if ($hash -cne (Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256).Hash) {
-        throw "SHA256 mismatch: $EntryName"
+        throw "SHA256 mismatch: $($Entry.FullName)"
     }
 }
 
@@ -53,15 +51,26 @@ foreach ($kind in 'Windows','Source') {
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
     try {
         $exe = if ($kind -eq 'Windows') { 'XMUT-hotspot.exe' } else { 'PPPoE-Hotspot/XMUT-hotspot.exe' }
-        Assert-BundleHash $archive $exe $launcher
-        foreach ($entry in 'LICENSE','Hotspot.cmd','win/Hotspot.cmd','win/Hotspot.ps1','win/PanelInstance.ps1','win/Hotspot.xaml','win/Preflight.ps1') {
-            Assert-BundleHash $archive "PPPoE-Hotspot/$entry" (Join-Path $root $entry)
-        }
+        $count = if ($kind -eq 'Windows') { 29 } else { 64 }
+        if ($archive.Entries.Count -ne $count -or !$archive.GetEntry($exe)) { throw "Unexpected layout: $file" }
+        $required = @('LICENSE','Hotspot.cmd','win/Hotspot.cmd','win/Hotspot.ps1','win/PanelInstance.ps1','win/Hotspot.xaml','win/Preflight.ps1')
         if ($kind -eq 'Source') {
-            foreach ($entry in 'win/Launcher.cs','.github/workflows/tests.yml','.github/ISSUE_TEMPLATE/bug_report.md','.github/PULL_REQUEST_TEMPLATE.md') {
-                Assert-BundleHash $archive "PPPoE-Hotspot/$entry" (Join-Path $root $entry)
-            }
+            $required += 'win/Launcher.cs','.github/workflows/tests.yml','.github/ISSUE_TEMPLATE/bug_report.md','.github/PULL_REQUEST_TEMPLATE.md'
+        }
+        foreach ($path in $required) {
+            if (!$archive.GetEntry("PPPoE-Hotspot/$path")) { throw "Missing entry: $path" }
+        }
+        $seen = @{}
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName
+            if ($seen.ContainsKey($name)) { throw "Duplicate entry: $name" }
+            $seen[$name] = $true
+            if ($name -ceq $exe) {
+                Assert-BundleHash $entry $launcher
+            } elseif ($name -cmatch '\APPPoE-Hotspot/([a-zA-Z0-9_./-]+)\z' -and !$name.Contains('..') -and !$name.Contains('//')) {
+                Assert-BundleHash $entry (Join-Path $root $Matches[1])
+            } else { throw "Unexpected entry: $name" }
         }
     } finally { $archive.Dispose() }
 }
-Write-Output "Bundle checks passed ($Tag, SHA256, freshly built launcher, original LICENSE and entry points)."
+Write-Output "Bundle checks passed ($Tag, SHA256, freshly built launcher, original LICENSE and all archive entries)."

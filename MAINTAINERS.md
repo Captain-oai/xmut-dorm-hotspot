@@ -141,4 +141,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Bundle.ps1 
 
 指定全新的输出目录。打包脚本按文件清单导出，检查可疑文本、逐项回读两个 ZIP 并写入 `SHA256SUMS.txt`。学生包根目录包含 `XMUT-hotspot.exe`，运行时文件与指南位于 `PPPoE-Hotspot/` 内。源码包另含测试、此文档及打包工具。不要上传历史仓库、运行目录或原始诊断数据。自动检查无法替代发布前人工复核，尤其要检查图片、许可署名和测试样本。
 
-`Test-Bundle.ps1` 独立核对两个 ZIP 的哈希、包内启动器和本次编译件、许可证及入口文件。若维护上传目录，请使用 `dist\pppoe-hotspot\XMUT-hotspot.exe` 作为该目录的启动器，避免再次编译产生不同哈希。CI 在推送 main、PR 和以 v 开头的标签上执行测试与打包校验，不会自动发布。
+`Test-Bundle.ps1` 独立核对两个 ZIP 的哈希与文件数，并逐项比对包内启动器与本次编译件、其他文件与工作树原件（含许可证及 `.github`）。若维护上传目录，请使用 `dist\pppoe-hotspot\XMUT-hotspot.exe` 作为该目录的启动器，避免再次编译产生不同哈希。CI 在推送 main、PR 和以 v 开头的标签上执行测试与打包校验，不会自动发布。
