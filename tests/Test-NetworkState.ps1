@@ -19,8 +19,8 @@ function Assert-Failure([scriptblock]$Action, $Pattern) {
 }
 function New-TestSession {
     $script:fake = @{
-        Adapter = [pscustomobject]@{ Name='Local* 10'; InterfaceGuid='{04e06104-34fd-46e4-a6c7-6835aebbd0ab}'; Status='Up'; InterfaceDescription='Microsoft Wi-Fi Direct Virtual Adapter'; NetLuid=$null }
-        UplinkGuid = '{de72cf4a-2580-4bf7-8478-0c67a02f1e03}'; History = @()
+        Adapter = [pscustomobject]@{ InterfaceIndex=5; Name='Local* 10'; InterfaceGuid='{04e06104-34fd-46e4-a6c7-6835aebbd0ab}'; Status='Up'; InterfaceDescription='Microsoft Wi-Fi Direct Virtual Adapter'; NetLuid=$null }
+        UplinkGuid = '{de72cf4a-2580-4bf7-8478-0c67a02f1e03}'; UplinkIndex = 9; History = @()
         Links = @{
             5 = [pscustomobject]@{ InterfaceIndex=5; InterfaceAlias='Local* 10'; ConnectionState='Connected'; Dhcp='Enabled'; Forwarding='Disabled' }
             9 = [pscustomobject]@{ InterfaceIndex=9; InterfaceAlias='Test PPP'; ConnectionState='Connected'; Dhcp='Disabled'; Forwarding='Disabled' }
@@ -37,7 +37,9 @@ function New-TestSession {
     $session.Program = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
     return $session
 }
-function Get-NetAdapter { $fake.Adapter }
+function Get-NetAdapter($InterfaceIndex) {
+    @($fake.Adapter,$fake.Replacement) | Where-Object { $_ -and (!$InterfaceIndex -or $_.InterfaceIndex -eq $InterfaceIndex) }
+}
 function Get-NetNat {
     param($Name)
     if ($fake.Nat) {
@@ -295,7 +297,11 @@ foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.
     Assert-Test ($resolved.CommandType -eq 'Function' -and $resolved.ScriptBlock.File -eq $PSCommandPath) "missing offline double: $name"
 }
 . $file
-function Get-HotspotUplinkGuid { $fake.UplinkGuid }
+function Get-HotspotUplinkGuid($Index,$Alias) {
+    if ($Index -eq $fake.UplinkIndex) { return $fake.UplinkGuid }
+    if ($Index -eq 9) { return $fake.Replacement.InterfaceGuid }
+    return ''
+}
 
 # Simulate providers with different name buffers. Never assume a particular
 # Windows release or a hard-coded adapter name. No real NAT is created here.
@@ -659,6 +665,57 @@ foreach ($change in 'renameAP','renamePPP','replaceAP','replacePPP','unknownAP',
         Assert-Test ($fake.Links[5].Forwarding -eq 'Enabled' -and $fake.Addresses.Count -eq 1) "never change AP on $change"
     } else { Assert-Test ($fake.Links[9].Forwarding -eq 'Enabled') "never change uplink on $change" }
 }
+# Renumbering can leave the same GUID and pending settings on a new index.
+# The old index can disappear or be assigned to an unrelated interface.
+foreach ($kind in 'Gateway','Dhcp','Hotspot','Upstream') {
+    foreach ($reuse in $false,$true) {
+        $state = New-TestSession
+        Enable-HotspotNetwork $state
+        $raw = $fake.Journal
+        $old = if ($kind -eq 'Upstream') { 9 } else { 5 }
+        $fake.Links[5].Forwarding = $fake.Links[9].Forwarding = 'Disabled'
+        $fake.Links[5].Dhcp = 'Enabled'
+        $moved = $fake.Links[$old]
+        $fake.Links.Remove($old)
+        $fake.Links[23] = $moved
+        $moved.InterfaceIndex = 23
+        $moved.InterfaceAlias = 'Renumbered'
+        if ($old -eq 5) { $fake.Adapter.InterfaceIndex = 23; $fake.Adapter.Name = $moved.InterfaceAlias }
+        else { $fake.UplinkIndex = 23 }
+        if ($kind -eq 'Gateway') { $fake.Addresses[0].InterfaceIndex = 23 } else { $fake.Addresses = @() }
+        if ($kind -eq 'Dhcp') { $moved.Dhcp = 'Disabled' }
+        if ($kind -in 'Hotspot','Upstream') { $moved.Forwarding = 'Enabled' }
+        if ($reuse) {
+            $fake.Replacement = [pscustomobject]@{ InterfaceIndex=$old; InterfaceGuid=[guid]::NewGuid().ToString('B') }
+            $fake.Links[$old] = [pscustomobject]@{ InterfaceIndex=$old; InterfaceAlias='Other'; Dhcp='Disabled'; Forwarding='Enabled' }
+        }
+        $fake.Links[77] = [pscustomobject]@{ InterfaceIndex=77; InterfaceAlias='Other VPN'; Forwarding='Enabled' }
+        $before = ConvertTo-Json @($fake.Links.Values + $fake.Addresses) -Compress
+        Assert-Test ((Get-HotspotRecoveryHint) -match '仍需检查') "preview after $kind renumbering, reuse=$reuse"
+        Assert-Failure { Invoke-HotspotRecovery } '仍需检查'
+        Assert-Test ($fake.Journal -ceq $raw -and !$fake.Nat -and !$fake.Rules.Count -and
+            (ConvertTo-Json @($fake.Links.Values + $fake.Addresses) -Compress) -ceq $before) "preserve $kind after renumbering, reuse=$reuse"
+        $fake.Addresses = @()
+        $moved.Dhcp = 'Enabled'
+        $moved.Forwarding = 'Disabled'
+        Invoke-HotspotRecovery
+        Assert-Test (!$fake.Journal) "ignore unrelated forwarding after $kind review, reuse=$reuse"
+    }
+}
+$state = New-TestSession
+Enable-HotspotNetwork $state
+$fake.UplinkIndex = 23
+$fake.Links[23] = $fake.Links[9]
+$fake.Links[23].InterfaceIndex = 23
+$fake.Links.Remove(9)
+foreach ($attempt in 1,2) {
+    Restore-HotspotNetwork $state
+    Assert-Test (!$state.Restored -and $fake.Journal -and $fake.Links[23].Forwarding -eq 'Enabled') "renumbered PPP is not a disconnection on attempt $attempt"
+}
+$fake.Links[23].Forwarding = 'Disabled'
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$fake.Journal) 'finish after checking renumbered PPP'
+
 foreach ($change in 'unplugged','guid','luid','upstream','prefix','foreignAddress','origin') {
     $state = New-TestSession
     $fake.Adapter.NetLuid = [uint64]19984723363151872

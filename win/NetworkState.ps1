@@ -501,14 +501,15 @@ function Restore-HotspotNetwork {
             $State.NatCreated = $false
         } catch { $State.RestoreErrors += "WinNAT $($_.Exception.Message)" }
     }
+    $missing = @()
     foreach ($index in @($State.ForwardingChanges.Keys)) {
         try {
             # Looking up a disconnected PPP index directly raises an error.
-            # If the interface vanished, its ActiveStore override is gone.
+            # Recheck by GUID before retiring a missing index, even on retry.
             $link = Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
                 Where-Object { $_.InterfaceIndex -eq $index }
             if (-not $link) {
-                $State.ForwardingChanges.Remove($index)
+                $missing += $index
                 continue
             }
             if (@($link).Count -ne 1 -or $link.InterfaceAlias -ne $State.ForwardingChanges[$index] -or
@@ -553,7 +554,8 @@ function Restore-HotspotNetwork {
     }
     if ($State.Journaled -and !$State.RestoreErrors.Count) {
         try {
-            Clear-HotspotRecoveryRecord $State.Id $State.JournalRaw
+            Clear-HotspotRecoveryRecord $State.Id $State.JournalRaw -AfterInterruption:($missing.Count -gt 0)
+            foreach ($index in $missing) { $State.ForwardingChanges.Remove($index) }
             $State.Journaled = $false
         } catch { $State.RestoreErrors += "恢复记录 $($_.Exception.Message)" }
     }

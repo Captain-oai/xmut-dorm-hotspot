@@ -208,16 +208,22 @@ function Get-HotspotPendingReview($Record) {
     $ppp = $Record.UpstreamForwarded -or $Record.Stage -ceq 'ForwardUpstream'
     if (!$address -and !$ap -and !$ppp) { return }
     $links = @(Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)
-    # An alias can change while the same interface retains its ActiveStore
-    # settings. A different GUID proves index reuse. Missing identity is
-    # inconclusive and must never authorize a rollback or silent retirement.
-    $hotspot = $links | Where-Object { $_.InterfaceIndex -eq $Record.HotspotIndex }
+    # An interface may be renamed and renumbered together. Follow its GUID
+    # for read-only checks. An unknown identity at the old index is ambiguous.
+    $index = $Record.HotspotIndex
+    if ($address -or $ap) {
+        $cards = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
+        $same = @($cards | Where-Object { $_.InterfaceGuid -and [guid]$_.InterfaceGuid -eq [guid]$Record.HotspotGuid })
+        if ($same.Count -gt 1) { '热点网卡设置归属' }
+        elseif ($same.Count -eq 1) { $index = $same[0].InterfaceIndex }
+    }
+    $hotspot = $links | Where-Object { $_.InterfaceIndex -eq $index }
     if ($hotspot -and ($address -or $ap)) {
         $forwarded = $ap -and $hotspot.Forwarding -ne 'Disabled'
         $assigned = $address -and (($Record.RestoreDhcp -and $hotspot.Dhcp -ne 'Enabled') -or
-            @(Get-HotspotAddresses $Record | Where-Object { $_.IPAddress -eq '192.168.137.1' }).Count)
+            @(Get-HotspotAddresses @{HotspotIndex=$index} | Where-Object { $_.IPAddress -eq '192.168.137.1' }).Count)
         if ($forwarded -or $assigned) {
-            $card = Get-NetAdapter -InterfaceIndex $Record.HotspotIndex -IncludeHidden -ErrorAction Stop
+            $card = $cards | Where-Object { $_.InterfaceIndex -eq $index }
             if (@($card).Count -ne 1 -or !$card.InterfaceGuid -or [guid]$card.InterfaceGuid -eq [guid]::Empty) {
                 '热点网卡设置归属'
             } elseif ([guid]$card.InterfaceGuid -eq [guid]$Record.HotspotGuid) {
@@ -228,10 +234,11 @@ function Get-HotspotPendingReview($Record) {
     }
     if ($ppp) {
         foreach ($link in $links) {
-            if ($link.InterfaceIndex -ne $Record.UpstreamIndex -or $link.Forwarding -eq 'Disabled') { continue }
-            $guid = Get-HotspotUplinkGuid $Record.UpstreamIndex $link.InterfaceAlias
-            if (!$guid -or !$Record.UpstreamGuid) { '宽带转发归属' }
-            elseif ([guid]$guid -eq [guid]$Record.UpstreamGuid) { '宽带转发' }
+            if ($link.Forwarding -eq 'Disabled') { continue }
+            $guid = Get-HotspotUplinkGuid $link.InterfaceIndex $link.InterfaceAlias
+            if (!$guid -or !$Record.UpstreamGuid) {
+                if ($link.InterfaceIndex -eq $Record.UpstreamIndex -or $link.InterfaceAlias -eq $Record.UpstreamAlias) { '宽带转发归属' }
+            } elseif ([guid]$guid -eq [guid]$Record.UpstreamGuid) { '宽带转发' }
         }
     }
 }
