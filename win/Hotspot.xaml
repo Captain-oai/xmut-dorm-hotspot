@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="宽带热点  ·  PPPoE Hotspot v1.0.3" Width="480" MinWidth="430" SizeToContent="Height"
+ Title="宽带热点  ·  PPPoE Hotspot v1.1.0" Width="480" MinWidth="430" SizeToContent="Height"
  WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize"
  FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="14" Background="#F3F6F9" Foreground="#142C40"
  UseLayoutRounding="True">
@@ -28,7 +28,7 @@
   </Style>
   <Style TargetType="CheckBox"><Setter Property="Margin" Value="0,8,0,2"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
  </Window.Resources>
- <ScrollViewer Background="#F3F6F9" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+ <ScrollViewer Name="PanelScroll" Background="#F3F6F9" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
   <StackPanel Margin="24,24,24,20">
    <DockPanel>
     <Border DockPanel.Dock="Left" Width="46" Height="46" CornerRadius="13" Background="#075F55" Margin="0,0,13,0">
@@ -63,12 +63,12 @@
        <TextBox Name="Plain" Visibility="Collapsed" MaxLength="63" FontFamily="Consolas" FontSize="16" IsReadOnly="True"/>
       </Grid>
      </DockPanel>
-     <TextBlock Text="密码仅保存在本机。12 至 63 个半角字符，不含空格。" FontSize="12" Foreground="#64798A" Margin="0,7,0,0"/>
+     <TextBlock TextWrapping="Wrap" Text="密码仅保存在本机。12 至 63 个半角字符，不含空格。" FontSize="12" Foreground="#64798A" Margin="0,7,0,0"/>
      <Separator Margin="0,15,0,11" Background="#E1E9F0"/>
      <Expander Header="高级设置" Name="Advanced">
       <StackPanel Margin="0,10,0,0">
        <TextBlock Text="宽带连接名称（留空自动识别）" FontSize="13"/>
-       <TextBox Name="Uplink" Margin="0,5,0,9"/>
+       <TextBox Name="Uplink" MaxLength="256" Margin="0,5,0,9"/>
        <TextBlock Text="IPv4 DNS（留空使用宽带提供的地址）" FontSize="13"/>
        <TextBox Name="Dns" Margin="0,5,0,4" MaxLength="15"/>
        <CheckBox Name="Reconnect" Content="宽带断开后，等待两分钟恢复共享"/>
@@ -86,9 +86,39 @@
    <Button Name="JoinQr" Margin="0,9,0,0" Height="39" Content="显示入网二维码" Visibility="Collapsed"/>
    <DockPanel Margin="0,12,0,0">
     <Button Name="Help" Content="连接指南" DockPanel.Dock="Right" FontSize="13" MinHeight="30"/>
-    <Button Name="Check" Content="检查网络" DockPanel.Dock="Right" FontSize="13" MinHeight="30" Margin="0,0,7,0" ToolTip="只读检查无线网卡、宽带、共享和端口占用。能否发出热点要在开启时验证。"/>
-    <TextBlock FontSize="12" Foreground="#52697C" VerticalAlignment="Center" TextWrapping="Wrap" Text="仅在获准的网络使用。关窗后继续共享。"/>
+    <Button Name="Check" Content="一键诊断" DockPanel.Dock="Right" FontSize="13" MinHeight="30" Margin="0,0,7,0" ToolTip="只读检查电脑网络。共享时仅查看本机运行状态。"/>
+    <Button Name="Recover" Content="一键恢复" DockPanel.Dock="Right" FontSize="13" MinHeight="30" Margin="0,0,7,0" ToolTip="无需拨号。确认并授权后，仅清理上次热点可核实的共享残留。"/>
+    <TextBlock Name="UsageNote" FontSize="12" Foreground="#52697C" VerticalAlignment="Center" Margin="0,0,5,0" TextWrapping="Wrap" Text="仅在获准的网络使用。&#10;关窗后继续共享。"/>
    </DockPanel>
+   <Border Name="Diagnosis" Visibility="Collapsed" Margin="0,14,0,0" CornerRadius="12" Padding="17,14"
+           Background="White" BorderBrush="#D6E2E9" BorderThickness="1">
+    <StackPanel>
+     <DockPanel>
+      <Button Name="Dismiss" DockPanel.Dock="Right" Content="收起" FontSize="12" Padding="9,2" MinHeight="26"/>
+      <TextBlock Name="CheckTime" DockPanel.Dock="Right" Foreground="#52697C" VerticalAlignment="Center" FontSize="12" Margin="0,0,10,0"/>
+      <TextBlock Text="一键诊断" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+     </DockPanel>
+     <Border Name="Finding" CornerRadius="7" Background="#EFF4F8" Margin="0,11,0,0" Padding="12,10">
+      <StackPanel>
+       <TextBlock Name="Summary" TextWrapping="Wrap" FontWeight="SemiBold" FontSize="15" AutomationProperties.LiveSetting="Polite"/>
+       <TextBlock Name="Detail" TextWrapping="Wrap" Foreground="#334E64" LineHeight="20" Margin="0,4,0,0"/>
+      </StackPanel>
+     </Border>
+     <TextBlock Name="History" Visibility="Collapsed" TextWrapping="Wrap" Margin="1,8,0,0" FontSize="12" Foreground="#52697C"/>
+     <Button Name="Action" Visibility="Collapsed" Margin="0,11,0,0" MinHeight="38" Background="#076D60" Foreground="White" FontWeight="SemiBold"/>
+     <Grid Margin="0,10,0,0">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="9"/><ColumnDefinition/></Grid.ColumnDefinitions>
+      <Button Name="Retry" Content="重新检测" FontSize="13"/>
+      <Button Name="PreviewReport" Grid.Column="2" Content="预览故障报告" FontSize="13"/>
+     </Grid>
+     <StackPanel Name="ReportBox" Visibility="Collapsed" Margin="0,12,0,0">
+      <TextBlock Text="仅含系统版本和检查结果。请核对后再复制，不会自动上传。" TextWrapping="Wrap" FontSize="12" Foreground="#40576B"/>
+      <TextBox Name="ReportText" IsReadOnly="True" TextWrapping="Wrap" Height="Auto" VerticalContentAlignment="Top"
+               AcceptsReturn="True" FontSize="12" FontFamily="Consolas" Margin="0,7,0,8" AutomationProperties.Name="故障报告预览"/>
+      <Button Name="CopyReport" Content="复制故障报告"/>
+     </StackPanel>
+    </StackPanel>
+   </Border>
   </StackPanel>
  </ScrollViewer>
 </Window>

@@ -100,7 +100,62 @@ Assert-UpstreamError { Select-HotspotUplink ($links + $virtual) ($routes + (New-
 $script:seen = 0
 $script:lookups = 0
 function Start-Sleep { param($Milliseconds) }
-function Get-HotspotSnapshot {
+# The last RAS observation, not an earlier retry, determines the result.
+function Get-HotspotBroadbandNames {
+    if ($script:serveLine) { return 'Test PPP' }
+    $script:rasReads++
+    if ($script:rasReads -eq $script:failRead) { throw 'simulated read failure' }
+}
+$script:rasReads = 0
+$script:failRead = 1
+$proof = @{}
+Assert-UpstreamError { Get-HotspotUplink -Evidence $proof } '没有已连接'
+Assert-UpstreamCheck ($script:rasReads -eq 3 -and $proof.ReasonCode -ceq 'NoBroadband' -and $proof.Broadband -ceq 'Disconnected') 'confirmed empty RAS list'
+$script:rasReads = 0
+$script:failRead = 3
+Assert-UpstreamError { Get-HotspotUplink -Evidence $proof } 'simulated read failure'
+Assert-UpstreamCheck ($script:rasReads -eq 3 -and $proof.ReasonCode -ceq 'Unknown' -and $proof.Broadband -ceq 'Unknown') 'discard previous RAS evidence on failed read'
+
+# Exercise the real snapshot builder with a controlled adapter table. Never
+# combine a same-name card's GUID, address or DNS with another IPv4 index.
+$script:serveLine = $true
+function Get-NetIPInterface { return @{InterfaceAlias='Test PPP'; InterfaceIndex=2; ConnectionState='Connected'; Forwarding='Disabled'} }
+function Get-NetRoute { return $default }
+function Get-NetIPAddress { return [pscustomobject]@{IPAddress='192.0.2.7'} }
+function Get-DnsClientServerAddress { return @{ServerAddresses=@('192.0.2.53')} }
+function Get-HotspotInterfaceSnapshot { $script:adapters }
+$props = [pscustomobject]@{Index=2; UnicastAddresses=@(@{Address=[ipaddress]'192.0.2.5'}); DnsAddresses=@([ipaddress]'192.0.2.54')}
+$props | Add-Member ScriptMethod GetIPv4Properties { return @{Index=$this.Index} }
+$card = [pscustomobject]@{Name='Test PPP'; OperationalStatus='Up'; Id=[guid]::NewGuid().ToString('D'); Properties=$props}
+$card | Add-Member ScriptMethod GetIPProperties { return $this.Properties }
+$script:adapters = @($card)
+$chosen = Get-HotspotUplink
+Assert-UpstreamCheck ($chosen.InterfaceGuid -ceq ([guid]$card.Id).ToString('B') -and $chosen.Address -eq '192.0.2.5' -and
+    $chosen.Dns[0] -eq '192.0.2.54' -and $chosen.Forwarding -eq 'Disabled') 'capture exact PPP identity and IPv4 data'
+$props.Index = 99
+$chosen = Get-HotspotUplink
+Assert-UpstreamCheck (!$chosen.InterfaceGuid -and $chosen.Address -eq '192.0.2.7' -and $chosen.Dns[0] -eq '192.0.2.53') 'wrong interface index'
+$props.Index = 2
+$script:adapters = @($card,$card)
+Assert-UpstreamCheck (!(Get-HotspotUplink).InterfaceGuid) 'ambiguous network identity'
+$script:adapters = @($card)
+foreach ($badId in '', 'not-a-guid', [guid]::Empty) {
+    $card.Id = $badId
+    Assert-UpstreamCheck (!(Get-HotspotUplink).InterfaceGuid) 'missing or invalid network identity'
+}
+
+# No connection probes and no fallback to an unrequested resolver.
+$noDns = @{Dns=@(); DnsUnverified=$true}
+Assert-UpstreamError { Get-HotspotResolvers $noDns -Evidence $proof } '暂时无法确认'
+Assert-UpstreamCheck ($proof.ReasonCode -ceq 'Unknown') 'unreadable DNS is inconclusive'
+Assert-UpstreamCheck ((Get-HotspotResolvers $noDns '192.0.2.53') -eq '192.0.2.53') 'explicit override after failed DNS read'
+Assert-UpstreamError { Get-HotspotResolvers $noDns '127.0.0.1' -Evidence $proof } '高级设置'
+Assert-UpstreamCheck ($proof.ReasonCode -ceq 'Unknown') 'invalid manual override is not missing broadband DNS'
+$noDns.DnsUnverified=$false
+Assert-UpstreamError { Get-HotspotResolvers $noDns -Evidence $proof } '未提供'
+Assert-UpstreamCheck ($proof.ReasonCode -ceq 'NoDns') 'verified empty resolver list'
+
+function Get-HotspotSnapshot([hashtable]$Evidence) {
     $script:seen++
     if ($script:seen -le $script:stale) { return [pscustomobject]@{ Links=$links; Routes=$ambiguous } }
     return [pscustomobject]@{ Links=$links; Routes=$routes }
@@ -117,5 +172,6 @@ $script:stale=3
 Assert-UpstreamCheck ((Get-HotspotUplink).Index -eq 2 -and $script:seen -eq 3 -and $script:lookups -eq 2) 'persistent stale route confirmed by OS'
 $script:seen=0
 $script:split=$true
-Assert-UpstreamError { Get-HotspotUplink } '接口不一致'
+Assert-UpstreamError { Get-HotspotUplink -Evidence $proof } '接口不一致'
+Assert-UpstreamCheck ($proof.ReasonCode -ceq 'UplinkConflict') 'persistent routing conflict differs from a failed RAS query'
 Write-Output "Upstream offline checks passed ($script:checks)"

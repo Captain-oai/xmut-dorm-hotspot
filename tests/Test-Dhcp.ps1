@@ -48,6 +48,49 @@ public static class OfflineDhcpTests
         return null;
     }
 
+    static void CheckReplyTarget(byte[] packet, IPAddress address)
+    {
+        Check(target.Port == 68 && target.Address.Equals(address), "DHCP client endpoint");
+        Check(state.InterfaceIndex == Index, "originating interface");
+        int calls = 0;
+        int sent = DshDhcp.InterfaceSender.WithMessage(state.InterfaceIndex, packet, target,
+            delegate(ref DshDhcp.InterfaceSender.Message msg) {
+                calls++;
+                Check(Marshal.SizeOf(msg) == (IntPtr.Size == 8 ? 56 : 28) && msg.Count == 1 &&
+                    msg.DestinationLength == 16 && msg.Flags == 0, "native WSAMSG layout");
+                var dest = new byte[4];
+                Marshal.Copy(IntPtr.Add(msg.Destination, 4), dest, 0, 4);
+                Check(Marshal.ReadInt16(msg.Destination) == 2 && Marshal.ReadByte(msg.Destination, 2) == 0 &&
+                    Marshal.ReadByte(msg.Destination, 3) == 68 && address.Equals(new IPAddress(dest)),
+                    "SOCKADDR_IN destination and network order port");
+                var control = msg.Control.Data;
+                int header = IntPtr.Size == 8 ? 16 : 12;
+                Check(msg.Control.Length == header + 8 && Marshal.ReadIntPtr(control).ToInt64() == header + 8 &&
+                    Marshal.ReadInt32(control, header - 8) == 0 && Marshal.ReadInt32(control, header - 4) == 19,
+                    "WSACMSGHDR IPv4 IP_PKTINFO");
+                var source = new byte[4];
+                Marshal.Copy(IntPtr.Add(control, header), source, 0, 4);
+                Check(Gateway.Equals(new IPAddress(source)) && Marshal.ReadInt32(control, header + 4) == Index,
+                    "IN_PKTINFO forces gateway source and exact interface index");
+                Check(Marshal.ReadInt32(msg.Buffers) == packet.Length, "WSABUF length");
+                var actual = new byte[packet.Length];
+                Marshal.Copy(Marshal.ReadIntPtr(msg.Buffers, IntPtr.Size), actual, 0, actual.Length);
+                Check(BitConverter.ToString(actual) == BitConverter.ToString(packet), "unchanged payload");
+                return actual.Length;
+            });
+        Check(calls == 1 && sent == packet.Length, "exactly one scoped datagram");
+    }
+
+    static void CheckBroadcast(byte[] reply, byte kind, byte bit, byte host)
+    {
+        CheckReplyTarget(reply, IPAddress.Broadcast);
+        Check(reply[242] == kind && reply[10] == bit && reply[11] == 0, "reply type and client B flag");
+        Check(BitConverter.ToUInt32(reply,12) == 0 && BitConverter.ToUInt32(reply,20) == 0 &&
+            BitConverter.ToUInt32(reply,24) == 0, "no client, boot server or relay address");
+        Check(host == 0 ? BitConverter.ToUInt32(reply,16) == 0 :
+            BitConverter.ToString(reply,16,4) == BitConverter.ToString(Ip(host).GetAddressBytes()), "yiaddr");
+    }
+
     static void RejectConfig(string dir, int index, int mtu, params string[] dns)
     {
         try { new DshDhcp.Protocol(dir, index, mtu, dns, now); }
@@ -79,6 +122,27 @@ public static class OfflineDhcpTests
         RejectConfig(dir, Index, 0, "127.0.0.1");
         RejectConfig(dir, Index, 0, "192.0.2.3", "192.0.2.4", "192.0.2.5");
         state = new DshDhcp.Protocol(dir, Index, 1480, Dns, now);
+        bool blocked = false;
+        try {
+            DshDhcp.InterfaceSender.WithMessage(0, new byte[1], new IPEndPoint(IPAddress.Broadcast, 68),
+                delegate { throw new Exception("unscoped message reached dispatch"); });
+        }
+        catch (ArgumentOutOfRangeException) { blocked = true; }
+        Check(blocked, "never send without an interface");
+        foreach (byte bit in new byte[] { 0, 0x80 })
+        {
+            // INIT-REBOOT after a different subnet. An old mask can make
+            // 192.168.137.255 unreachable, so NAK must use 255.255.255.255.
+            var old = Request(3, 83, IPAddress.Parse("192.0.2.25"), clientId:new byte[] {1,2,3});
+            old[10] = bit;
+            Check(Receive(old, index:Index+1) == null && target == null, "no NAK on other interface");
+            var negative = Receive(old);
+            CheckBroadcast(negative, 6, bit, 0);
+            Check(negative[7] == 77 && negative[33] == 83 && Option(negative,61) == "01-02-03" &&
+                Option(negative,54) == "C0-A8-89-01" && Option(negative,51) == null &&
+                Option(negative,1) == null && Option(negative,3) == null && Option(negative,6) == null,
+                "NAK identifies transaction and server without lease or network options");
+        }
         byte[] discover = Request(1, 1, Ip(23));
         Check(Receive(discover, 9) == null && Receive(discover, 0) == null, "wrong or absent interface");
         Check(Receive(discover, port:67) == null, "relay source port");
@@ -94,7 +158,9 @@ public static class OfflineDhcpTests
         Check(Receive(bad) == null, "missing end marker");
         var offer = Receive(discover);
         Check(offer[0] == 2 && offer[7] == 77 && offer[19] == 23 && Option(offer,53) == "02", "offer");
-        Check(target.Address.Equals(Ip(255)) && target.Port == 68, "broadcast initial offer");
+        CheckBroadcast(offer, 2, 0, 23);
+        var discoverB = Request(1, 1, Ip(23)); discoverB[10] = 0x80;
+        CheckBroadcast(Receive(discoverB, dest:Ip(255)), 2, 0x80, 23);
         var io = new DshDhcp.DatagramGuard(state);
         int sent = 0;
         io.Send(delegate { throw new SocketException((int)SocketError.HostUnreachable); }, offer, target);
@@ -127,6 +193,10 @@ public static class OfflineDhcpTests
         }
         var ack = Receive(Request(3,1,Ip(23),Gateway));
         Check(Option(ack,53) == "05" && Option(ack,51) == "00-00-0E-10" && ack[19] == 23, "one hour ACK");
+        CheckBroadcast(ack, 5, 0, 23);
+        var selectB = Request(3,1,Ip(23),Gateway); selectB[10] = 0x80;
+        CheckBroadcast(Receive(selectB), 5, 0x80, 23);
+        CheckBroadcast(Receive(Request(3,1,ci:Ip(24)), source:Ip(24), dest:Gateway), 6, 0, 0);
         Check(state.Error == "" && NoTempFiles(dir), "write recovery and temp cleanup");
         var opaque = new byte[] { 2,0,0,0,0,1 };
         Check(Receive(Request(1,2,Ip(23),clientId:opaque))[19] != 23, "client ID distinct from raw MAC");
@@ -163,6 +233,10 @@ public static class OfflineDhcpTests
         now = now.AddMinutes(30);
         var renew = Receive(Request(3,1,ci:Ip(23)), source:Ip(23), dest:Gateway);
         Check(Option(renew,53) == "05" && target.Address.Equals(Ip(23)), "unicast renewal");
+        CheckReplyTarget(renew, Ip(23));
+        string clientIp = BitConverter.ToString(Ip(23).GetAddressBytes());
+        Check(BitConverter.ToString(renew,12,4) == clientIp && BitConverter.ToString(renew,16,4) == clientIp,
+            "renewal ciaddr and yiaddr");
         Check(Receive(Request(8,2,ci:Ip(23)),source:Ip(24)) == null, "mismatched INFORM source");
         var inform = Receive(Request(8,2,ci:Ip(23)), source:Ip(23));
         Check(inform[19] == 0 && Option(inform,51) == null && target.Address.Equals(Ip(23)), "INFORM no lease");

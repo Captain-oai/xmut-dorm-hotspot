@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
+  <title id="title">XMUT · PPPoE Hotspot</title>
+  <desc id="desc">Windows 11 电脑通过 Wi-Fi 热点将已拨通的宽带共享给手机。</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35">
+      <stop stop-color="#081f2c"/><stop offset=".48" stop-color="#083338"/><stop offset="1" stop-color="#075750"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#17dbaa" stop-opacity=".49"/><stop offset="1" stop-color="#21c497" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#031a20" stop-opacity=".77"/><stop offset="1" stop-color="#031a20" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metal" x1=".2" x2=".8" y2="1">
+      <stop stop-color="#edfffa"/><stop offset=".24" stop-color="#91c7c6"/><stop offset=".59" stop-color="#ecfffc"/><stop offset="1" stop-color="#90babf"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#98c1c1"/><stop offset=".18" stop-color="#cee9e4"/><stop offset=".71" stop-color="#5a9097"/><stop offset=".76" stop-color="#b4dad8"/><stop offset=".81" stop-color="#46757d"/><stop offset="1" stop-color="#214452"/>
+    </linearGradient>
+    <linearGradient id="display" x1="0" y1="0" x2=".95" y2="1">
+      <stop stop-color="#117973"/><stop offset=".52" stop-color="#054348"/><stop offset="1" stop-color="#072634"/>
+    </linearGradient>
+    <linearGradient id="phone" x2=".4" y2="1">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#b8f4df"/>
+    </linearGradient>
+    <pattern id="dots" patternUnits="userSpaceOnUse" width="25" height="25">
+      <circle cx="1.5" cy="1.5" r="1.15" fill="#93ffde" opacity=".25"/>
+    </pattern>
+    <pattern id="keys" patternUnits="userSpaceOnUse" width="16" height="10">
+      <rect x="1" y="1" width="14" height="8" rx="1.6" fill="#264550"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="380" rx="24"/></clipPath>
+    <clipPath id="glass"><rect x="10" y="10" width="286" height="174" rx="9"/></clipPath>
+    <g id="wifi" fill="none" stroke-linecap="round">
+      <path d="M-57 -19Q0 -70 57 -19M-38 1Q0 -33 38 1M-18 21Q0 5 18 21" stroke="currentColor" stroke-width="12"/>
+      <circle cy="41" r="7.5" fill="currentColor"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#bg)" d="M0 0h1200v380H0z"/>
+    <ellipse cx="957" cy="184" rx="454" ry="377" fill="url(#glow)"/>
+    <path d="M512 0h688v380H512z" fill="url(#dots)"/>
+    <g fill="none" stroke="#81f1cc" stroke-opacity=".21">
+      <ellipse cx="911" cy="191" rx="378" ry="176" transform="rotate(-22 911 191)"/>
+      <ellipse cx="916" cy="188" rx="424" ry="225" transform="rotate(-22 916 188)"/>
+      <ellipse cx="913" cy="190" rx="307" ry="144" transform="rotate(-22 913 190)"/>
+    </g>
+    <g fill="#91ffdb">
+      <circle cx="607" cy="306" r="4"/><circle cx="1167" cy="51" r="3"/>
+      <path d="M645 99h14m-7-7v14m482 231h14m-7-7v14" fill="none" stroke="#8af3d0" stroke-width="2"/>
+    </g>
+
+    <!-- Wordmark -->
+    <g transform="translate(74 76)">
+      <rect width="44" height="44" rx="12" fill="#89f6cf"/>
+      <use href="#wifi" color="#073d39" transform="translate(22 21) scale(.224)"/>
+    </g>
+    <g font-family="Segoe UI,Helvetica Neue,Arial,sans-serif">
+      <text x="136" y="106" font-size="22" letter-spacing="4" font-weight="700" fill="#a9f9db">XMUT</text>
+      <path d="M235 88v20" stroke="#78ada7" stroke-width="1.5"/>
+      <text x="258" y="106" font-size="20" letter-spacing="2.8" font-weight="500" fill="#b4d6d5">WINDOWS 11</text>
+      <text x="69" y="217" font-size="78" font-weight="700" fill="#f3fffb" letter-spacing="-2.5">PPPoE <tspan fill="#82f4c9">Hotspot</tspan></text>
+      <text x="75" y="286" font-family="Microsoft YaHei UI,Microsoft YaHei,PingFang SC,Noto Sans CJK SC,sans-serif" font-size="31" font-weight="500" letter-spacing="1.2" fill="#d4ebe8">电脑拨通宽带，手机扫码上网。</text>
+    </g>
+
+    <!-- Laptop -->
+    <ellipse cx="870" cy="318" rx="293" ry="53" fill="url(#shadow)" transform="rotate(7 870 318)"/>
+    <g transform="matrix(.935 .188 .033 .986 727 32)">
+      <rect x="5" y="-1" width="307" height="199" rx="17" fill="url(#metal)"/>
+      <rect width="307" height="199" rx="17" fill="#08212b" stroke="#cdf5eb" stroke-width="2.4"/>
+      <g clip-path="url(#glass)">
+        <path fill="url(#display)" d="M10 10h286v174H10z"/>
+        <circle cx="154" cy="97" r="144" fill="url(#glow)"/>
+        <g fill="none" stroke="#a7ffdb">
+          <circle cx="154" cy="97" r="71" stroke-opacity=".35"/>
+          <circle cx="154" cy="97" r="92" stroke-opacity=".21"/>
+          <circle cx="154" cy="97" r="115" stroke-opacity=".11"/>
+        </g>
+        <path fill="#ccffed" opacity=".07" d="M0 0h205L14 203H0z"/>
+        <use href="#wifi" transform="translate(154 98) scale(.84)" color="#acffe0"/>
+      </g>
+      <circle cx="153" cy="5.5" r="1.8" fill="#497f84"/>
+      <rect x="29" y="191" width="248" height="5" rx="2.5" fill="#345962"/>
+    </g>
+    <path d="M643 275v8q0 6 9 8l263 53q12 3 21-3l84-51q5-3 5-8v-4L734 221z" fill="url(#rim)"/>
+    <g transform="matrix(.935 .188 -.969 .583 734 221)">
+      <rect width="308" height="99" rx="8" fill="url(#metal)" stroke="#dcfff9" stroke-width="1.3"/>
+      <rect x="19" y="6" width="270" height="54" rx="4" fill="url(#keys)"/>
+      <rect x="104" y="65" width="100" height="29" rx="4" fill="#b0d2d2" stroke="#81acb0"/>
+      <path d="M124 98h60" stroke="#5d9093" stroke-width="3.5" stroke-linecap="round"/>
+    </g>
+    <path d="m990 304 20-12" stroke="#0d303a" stroke-width="3.5" stroke-linecap="round"/>
+
+    <!-- Connected handset -->
+    <ellipse cx="1079" cy="333" rx="101" ry="25" fill="url(#shadow)" transform="rotate(-9 1079 333)"/>
+    <g transform="matrix(.972 -.202 -.071 1 1037 147)">
+      <rect x="-6" y="-2" width="116" height="205" rx="22" fill="url(#metal)"/>
+      <rect width="112" height="203" rx="21" fill="#0d2c34" stroke="#c9fff0" stroke-width="1.6"/>
+      <rect x="5.5" y="6" width="101" height="191" rx="16" fill="url(#phone)"/>
+      <rect x="40" y="12" width="32" height="7" rx="3.5" fill="#13333c"/>
+      <circle cx="56" cy="96" r="37" fill="#79e2be" opacity=".4"/>
+      <circle cx="56" cy="96" r="29" fill="#08786a"/>
+      <path d="m43 96 9 9 18-20" fill="none" stroke="white" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="28" y="145" width="56" height="5" rx="2.5" fill="#67bfa9"/>
+      <rect x="38" y="156" width="36" height="4" rx="2" fill="#89d7c1"/>
+      <path d="M39 188h34" stroke="#39665f" stroke-width="3.2" stroke-linecap="round"/>
+    </g>
+    <use href="#wifi" transform="translate(1085 78) rotate(-11) scale(.53)" color="#a6ffdb"/>
+  </g>
+</svg>

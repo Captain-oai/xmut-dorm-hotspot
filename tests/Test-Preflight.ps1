@@ -2,12 +2,18 @@
 # Every network operation in this suite is a local test double.
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '..\win'
-foreach ($file in 'Common','Wireless','NetworkState','Upstream','Preflight') { . (Join-Path $root "$file.ps1") }
-function Get-HotspotRecoveryHint {
-    if ($case -eq 'Nat') { throw '已有其他或无法确认归属的 WinNAT 配置。' }
-    if ($case -in 'Journal','JournalNoPpp') { return '上次热点记录待核对。' }
-    if ($case -eq 'Limited') { return '当前权限不足，开启时将以管理员权限核对共享配置。' }
+foreach ($file in 'Common','Wireless','NetworkState','Recovery','Upstream','Preflight') { . (Join-Path $root "$file.ps1") }
+function Get-HotspotStoredValue {
+    if ($case -in 'Limited','Permission') { throw [UnauthorizedAccessException]::new() }
+    if ($case -eq 'SpoofJournal') { throw '上次热点未恢复，宽带未连接。' }
 }
+function Get-HotspotRecoveryRecord {
+    if ($case -in 'Journal','JournalNoPpp') { return @{Version=1; Id='synthetic'} }
+}
+function Get-NetNat {
+    if ($case -eq 'Nat') { return @{Name='Other'} }
+}
+function Get-HotspotRecoveryRules {}
 function Get-HotspotRadioState {
     if ($case -in 'Unknown','SoftwareOff','HardwareOff','NoAdapter','ServiceStopped') { return $case }
     if ($case -in 'Disabled','Driver') { return 'NoAdapter' }
@@ -26,16 +32,41 @@ function Get-Service($Name,$ErrorAction) {
     if ($Name -eq 'MpsSvc' -and $case -eq 'FirewallStopped') { return @{Status='Stopped'} }
     return @{Status='Running'}
 }
-function Assert-HotspotComponents { if ($case -eq 'Missing') { throw '缺少热点所需的 Windows 组件。' } }
-function Get-HotspotUplink($Alias) {
-    if ($case -in 'NoPpp','JournalNoPpp') { throw '请先拨通宽带。' }
-    if ($case -eq 'UplinkDenied') { throw [UnauthorizedAccessException]::new() }
-    if ($case -eq 'Dns') { return @{Ppp=$true;Index=13;Address='192.0.2.1';Dns=@()} }
-    return @{Ppp=$true;Index=13;Address='192.0.2.1';Dns=@('192.0.2.53')}
+function Assert-HotspotComponents([switch]$Proxy, [hashtable]$Evidence) {
+    if ($case -eq 'Missing') { Stop-HotspotPreflight $Evidence Components '缺少热点所需的 Windows 组件。' }
 }
-function Get-NetIPInterface { if ($case -eq 'Stale') { [pscustomobject]@{ConnectionState='Disconnected';InterfaceIndex=80} } }
+function Start-Sleep { param($Milliseconds) }
+function Find-NetRoute {}
+function Get-HotspotSnapshot([hashtable]$Evidence) {
+    if ($case -in 'NoPpp','JournalNoPpp') {
+        $Evidence.Broadband = 'Disconnected'
+        $Evidence.ReasonCode = 'NoBroadband'
+        throw '请先拨通宽带。'
+    }
+    if ($case -eq 'Spoof') { throw '请先拨通宽带。' }
+    if ($case -eq 'UplinkDenied') { throw [UnauthorizedAccessException]::new() }
+    $Evidence.Broadband = 'Connected'
+    $line = @{Ppp=$true;Name='Test';Index=13;Address='192.0.2.1';Dns=@('192.0.2.53');Metric=10}
+    if ($case -in 'Dns','DnsUnreadable') { $line.Dns = @(); $line.DnsUnverified = $case -eq 'DnsUnreadable' }
+    if ($case -eq 'NoIdentity') { $line.Forwarding='Disabled' }
+    if ($case -eq 'NoWrite') { $line.Forwarding='Enabled' }
+    if ($case -eq 'PendingIp') { $line.Ppp = $false }
+    if ($case -eq 'MissingDns') { $line.Dns = $null }
+    $links = @($line)
+    $routes = @(@{DestinationPrefix='0.0.0.0/0';InterfaceIndex=13;RouteMetric=10})
+    if ($case -in 'MultiPpp','OtherRoute') {
+        $links += @{Ppp=($case -eq 'MultiPpp');Index=14;Name='Other';Metric=1}
+        $routes += @{DestinationPrefix='0.0.0.0/0';InterfaceIndex=14;RouteMetric=1}
+    }
+    return @{Links=$links; Routes=$routes}
+}
+function Get-NetIPInterface {
+    if ($case -eq 'Stale') { [pscustomobject]@{ConnectionState='Disconnected';InterfaceIndex=80} }
+    if ($case -eq 'LostUplink') { [pscustomobject]@{ConnectionState='Disconnected';InterfaceIndex=13} }
+}
 function Get-NetRoute {
     if ($case -in 'Route','Stale') { [pscustomobject]@{InterfaceIndex=80;DestinationPrefix='192.168.0.0/16'} }
+    if ($case -eq 'SpoofSubnet') { throw '网段冲突' }
     if ($case -eq 'RouteDenied') { throw [UnauthorizedAccessException]::new() }
 }
 function Get-NetIPAddress {
@@ -59,21 +90,41 @@ function New-HotspotPublisher { throw 'Publisher must never be constructed' }
 function Invoke-HotspotRecovery { throw 'Recovery must never run' }
 function Write-HotspotJson { throw 'Unexpected write' }
 $cases = @{
-    Default='Available/待启动验证'; Stale='Available/待启动验证'; Unknown='Recheck/无线.*待启动验证'
-    HardwareOff='Error/硬件开关'; SoftwareOff='Error/Wi-Fi 开关'; NoAdapter='Error/可用的无线网卡'
-    ServiceStopped='Error/WLAN'; WlanStopped='Error/WLAN'; Missing='Error/组件'; Disabled='Error/禁用'
-    Busy='Error/占用'; Multi='Error/多块'; NoPpp='Error/拨通宽带'; Dns='Error/DNS'
-    Nat='Error/WinNAT'; Subnet='Error/网段'; Route='Error/网段'; Journal='Recheck/上次热点记录'
-    Udp='Error/端口'; Ics='Recheck/系统共享'; DnsRelay='Error/53'; Proxy='Error/8080'
-    Denied='Recheck/待启动验证'; RouteDenied='Recheck/待启动验证'; PortsDenied='Recheck/待启动验证'
-    Limited='Error/端口'; Driver='Error/驱动'; FirewallStopped='Recheck/防火墙'
-    UplinkDenied='Unverified/读取宽带'; JournalNoPpp='Error/拨通宽带.*上次热点记录'; ProxyV6='Recheck/8080'
+    NoIdentity='Recheck/UplinkIdentity/核对宽带接口身份'; NoWrite='Available/Ready/待启动验证'
+    Default='Available/Ready/待启动验证'; Stale='Available/Ready/待启动验证'; Unknown='Recheck/Unknown/无线.*待启动验证'
+    HardwareOff='Error/WifiDevice/硬件开关'; SoftwareOff='Error/WifiOff/Wi-Fi 开关'; NoAdapter='Error/WifiDevice/可用的无线网卡'
+    ServiceStopped='Error/WifiDevice/WLAN'; WlanStopped='Error/WifiDevice/WLAN'; Missing='Error/Components/组件'; Disabled='Error/WifiDevice/禁用'
+    Busy='Error/Conflict/占用'; Multi='Error/Conflict/多块'; NoPpp='Error/NoBroadband/拨通宽带'; Dns='Error/NoDns/DNS'
+    Nat='Error/Conflict/WinNAT'; Subnet='Error/Conflict/网段'; Route='Error/Conflict/网段'; Journal='Recheck/Recovery/上次热点记录'
+    Udp='Error/Conflict/端口'; Ics='Recheck/SharedAccess/系统共享'; DnsRelay='Error/Conflict/53'; Proxy='Error/Conflict/8080'
+    Denied='Recheck/Permission/待启动验证'; RouteDenied='Recheck/Permission/待启动验证'; PortsDenied='Recheck/Permission/待启动验证'
+    Limited='Error/Conflict/端口'; Driver='Error/WifiDevice/驱动'; FirewallStopped='Recheck/Components/防火墙'
+    UplinkDenied='Unverified/Permission/读取宽带'; JournalNoPpp='Error/NoBroadband/拨通宽带.*上次热点记录'; ProxyV6='Recheck/ProxyPort/8080'
+    MultiPpp='Error/UplinkConflict/多条'; OtherRoute='Error/UplinkConflict/优先级'; LostUplink='Error/UplinkConflict/已断开'
+    Permission='Recheck/Permission/权限'; DnsUnreadable='Error/Unknown/暂时无法确认'
+    MissingDns='Error/Unknown/暂时无法确认'; PendingIp='Error/Unknown/未找到'; AliasMismatch='Error/UplinkConflict/未找到'
+    Spoof='Error/Unknown/拨通宽带'; SpoofJournal='Error/Unknown/上次热点'; SpoofSubnet='Error/Unknown/网段冲突'
 }
 foreach ($case in $cases.Keys) {
-    $answer = @(Get-HotspotPreflight -DnsRelay:($case -eq 'DnsRelay') -Proxy:($case -in 'Proxy','ProxyV6'))
-    $phase, $pattern = $cases[$case].Split('/')
-    if ($answer.Count -ne 1 -or $answer[0].Phase -ne $phase -or $answer[0].Message -notmatch $pattern) {
-        throw "$case expected $phase / $pattern. Actual: $($answer[0].Phase) $($answer[0].Message)"
+    $target = if ($case -eq 'AliasMismatch') { 'Other' } else { '' }
+    $answer = @(Get-HotspotPreflight -Alias $target -DnsRelay:($case -eq 'DnsRelay') -Proxy:($case -in 'Proxy','ProxyV6'))
+    $phase, $reason, $pattern = $cases[$case].Split('/')
+    if ($answer.Count -ne 1 -or $answer[0].Phase -cne $phase -or $answer[0].Message -notmatch $pattern -or
+        $answer[0].ReasonCode -cne $reason) {
+        throw "$case expected $phase / $reason / $pattern. Actual: $($answer[0].Phase) $($answer[0].ReasonCode) $($answer[0].Message)"
     }
+    $wifi = if ($case -in 'Unknown','Nat','SpoofJournal') { 'Unknown' }
+        elseif ($reason -eq 'WifiOff') { 'Off' } elseif ($reason -eq 'WifiDevice') { 'Unavailable' } else { 'On' }
+    $ppp = if ($reason -eq 'NoBroadband') { 'Disconnected' }
+        elseif ($case -in 'Busy','Multi','Nat','SpoofJournal','Spoof','UplinkDenied','LostUplink' -or
+            $reason -in 'WifiDevice','WifiOff') { 'Unknown' } else { 'Connected' }
+    if ($answer[0].Wifi -cne $wifi -or $answer[0].Broadband -cne $ppp) {
+        throw "$case expected $wifi / $ppp. Actual: $($answer[0].Wifi) / $($answer[0].Broadband)"
+    }
+}
+# Warm up the same exception path, then inject plain user-controlled text.
+foreach ($case in @('Permission','SpoofJournal') * 3) {
+    $expected = if ($case -eq 'Permission') { 'Permission' } else { 'Unknown' }
+    if ((Get-HotspotPreflight).ReasonCode -ne $expected) { throw 'Recovery hint leaked a previous failure category' }
 }
 Write-Output "Preflight checks passed ($($cases.Count) simulations)."

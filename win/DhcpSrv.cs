@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -12,7 +13,7 @@ using System.Threading;
 public static class DshDhcp
 {
     private static readonly IPAddress Server = IPAddress.Parse("192.168.137.1");
-    private static readonly IPAddress Broadcast = IPAddress.Parse("192.168.137.255");
+    private static readonly IPAddress SubnetBroadcast = IPAddress.Parse("192.168.137.255");
     private static readonly object Lifecycle = new object();
     private static Worker _worker;
 
@@ -107,6 +108,79 @@ public static class DshDhcp
         }
     }
 
+    // Plain Winsock sendto(255.255.255.255) can broadcast on every interface.
+    // WSASendMsg + IP_PKTINFO selects both the source and the interface per
+    // datagram. Never retry a failed send with an unscoped broadcast.
+    internal static class InterfaceSender
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct WsaBuffer { internal int Length; internal IntPtr Data; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Message
+        {
+            internal IntPtr Destination;
+            internal int DestinationLength;
+            internal IntPtr Buffers;
+            internal int Count;
+            internal WsaBuffer Control;
+            internal int Flags;
+        }
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("ws2_32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern int WSASendMsg(HandleRef socket, ref Message message, int flags,
+            out int sent, IntPtr overlapped, IntPtr completion);
+
+        internal delegate int Dispatch(ref Message message);
+
+        internal static int Send(Socket socket, int index, byte[] packet, EndPoint target)
+        {
+            return WithMessage(index, packet, target, delegate(ref Message message) {
+                int sent;
+                if (WSASendMsg(new HandleRef(socket, socket.Handle), ref message, 0, out sent,
+                    IntPtr.Zero, IntPtr.Zero) != 0) throw new SocketException(Marshal.GetLastWin32Error());
+                return sent;
+            });
+        }
+
+        // Keep all native pointers valid for the synchronous call only. This
+        // also lets offline tests inspect the exact Winsock message without I/O.
+        internal static int WithMessage(int index, byte[] packet, EndPoint target, Dispatch dispatch)
+        {
+            if (index <= 0) throw new ArgumentOutOfRangeException("index");
+            var client = target as IPEndPoint;
+            if (client == null || client.Port != 68 || client.AddressFamily != AddressFamily.InterNetwork)
+                throw new ArgumentException("Expected an IPv4 DHCP client.");
+            SocketAddress address = client.Serialize();
+            // WSACMSGHDR (SIZE_T, int, int) followed by IN_PKTINFO (IN_ADDR, ULONG).
+            int headerSize = IntPtr.Size + 8;
+            int controlSize = headerSize + 8;
+            int bufferSize = Marshal.SizeOf(typeof(WsaBuffer));
+            IntPtr memory = Marshal.AllocHGlobal(checked(address.Size + controlSize + bufferSize + packet.Length));
+            try
+            {
+                for (int i = 0; i < address.Size; i++) Marshal.WriteByte(memory, i, address[i]);
+                IntPtr control = IntPtr.Add(memory, address.Size);
+                Marshal.WriteIntPtr(control, new IntPtr(controlSize));
+                Marshal.WriteInt32(control, IntPtr.Size, (int)SocketOptionLevel.IP);
+                Marshal.WriteInt32(control, IntPtr.Size + 4, (int)SocketOptionName.PacketInformation);
+                Marshal.Copy(Server.GetAddressBytes(), 0, IntPtr.Add(control, headerSize), 4);
+                Marshal.WriteInt32(control, headerSize + 4, index); // ipi_ifindex is in host byte order
+                IntPtr buffers = IntPtr.Add(control, controlSize);
+                IntPtr payload = IntPtr.Add(buffers, bufferSize);
+                Marshal.Copy(packet, 0, payload, packet.Length);
+                Marshal.StructureToPtr(new WsaBuffer { Length = packet.Length, Data = payload }, buffers, false);
+                var message = new Message {
+                    Destination = memory, DestinationLength = address.Size, Buffers = buffers, Count = 1,
+                    Control = new WsaBuffer { Length = controlSize, Data = control }
+                };
+                return dispatch(ref message);
+            }
+            finally { Marshal.FreeHGlobal(memory); }
+        }
+    }
+
     // One reader for both sockets serializes requests. The wildcard socket receives
     // initial broadcasts. The bound socket receives renewals and pins the source IP.
     private sealed class Worker
@@ -127,7 +201,6 @@ public static class DshDhcp
         {
             socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
-            socket.EnableBroadcast = true;
             socket.Bind(new IPEndPoint(address, 67));
         }
 
@@ -137,6 +210,8 @@ public static class DshDhcp
             {
                 Bind(_any, IPAddress.Any);
                 Bind(_local, Server);
+                _local.EnableBroadcast = true;
+                _local.SendTimeout = 2000;
                 Running = true;
                 _thread.Start();
             }
@@ -153,8 +228,18 @@ public static class DshDhcp
         {
             Running = false;
             _any.Close();
-            _local.Close();
+            // Socket.Handle must stay open for the entire native send.
+            lock (_local) { _local.Close(); }
             _thread.Join();
+        }
+
+        private int SendReply(byte[] packet, EndPoint target)
+        {
+            lock (_local)
+            {
+                if (!Running) return 0;
+                return InterfaceSender.Send(_local, State.InterfaceIndex, packet, target);
+            }
         }
 
         private void Loop()
@@ -199,7 +284,7 @@ public static class DshDhcp
                         IPEndPoint target;
                         byte[] reply = State.Process(buffer, count, info.Interface, info.Address,
                             (IPEndPoint)remote, DateTime.UtcNow, out target);
-                        if (reply != null && Running) output.Send(_local.SendTo, reply, target);
+                        if (reply != null && Running) output.Send(SendReply, reply, target);
                     }
                 }
             }
@@ -223,6 +308,7 @@ public static class DshDhcp
         private const int First = 20, Last = 199, LeaseSeconds = 3600, OfferSeconds = 60;
         private const int ConflictSeconds = 600;
         private readonly int _index, _mtu;
+        internal int InterfaceIndex { get { return _index; } }
         private readonly byte[] _dns;
         private readonly string _file, _declines;
         private readonly object _gate = new object();
@@ -263,7 +349,7 @@ public static class DshDhcp
                 IPAddress ip;
                 if (!IPAddress.TryParse(dns[i], out ip) || ip.AddressFamily != AddressFamily.InterNetwork ||
                     ip.ToString() != dns[i] || IPAddress.IsLoopback(ip) || ip.GetAddressBytes()[0] == 0 ||
-                    ip.GetAddressBytes()[0] >= 224 || ip.Equals(Broadcast))
+                    ip.GetAddressBytes()[0] >= 224 || ip.Equals(SubnetBroadcast))
                     throw new ArgumentException("Invalid IPv4 DNS server.");
                 ip.GetAddressBytes().CopyTo(_dns, 4 * i);
             }
@@ -464,8 +550,8 @@ public static class DshDhcp
         {
             target = null;
             // Missing packet metadata fails closed. A new client legitimately uses 0.0.0.0.
-            if (index != _index || remote.Port != 68 ||
-                !(Server.Equals(destination) || Broadcast.Equals(destination) || IPAddress.Broadcast.Equals(destination)) ||
+            if (index <= 0 || index != _index || remote.Port != 68 ||
+                !(Server.Equals(destination) || SubnetBroadcast.Equals(destination) || IPAddress.Broadcast.Equals(destination)) ||
                 !(IPAddress.Any.Equals(remote.Address) || OnLink(remote.Address))) return null;
             if (count < 244 || count > p.Length || p[0] != 1 || p[1] != 1 || p[2] != 6 ||
                 p[3] != 0 || !ReadIp(p, 24).Equals(IPAddress.Any) ||
@@ -519,7 +605,7 @@ public static class DshDhcp
             {
                 _requests++;
                 if (msg == 8) // DHCPINFORM returns configuration only; no address or lease.
-                    return Reply(p, clientId, 5, 0, ci, out target);
+                    return Reply(p, clientId, 5, 0, out target);
 
                 string key;
                 using (var sha = SHA256.Create())
@@ -563,14 +649,14 @@ public static class DshDhcp
                     if (host == 0) return null;
                     if (known == 0 || !_pool[host].Confirmed)
                         _pool[host] = new Slot { Key = key, Expires = now.AddSeconds(OfferSeconds) };
-                    return Reply(p, clientId, 2, host, Broadcast, out target);
+                    return Reply(p, clientId, 2, host, out target);
                 }
 
                 // SELECTING must match our offer. INIT-REBOOT for an unknown client
                 // on this link is ignored, so the client can retry with DISCOVER.
                 if (serverId == null && known == 0 && OnLink(requested ?? ci)) return null;
                 if (known == 0 || known != want || (configured && !_pool[known].Confirmed))
-                    return Reply(p, clientId, 6, 0, Broadcast, out target);
+                    return Reply(p, clientId, 6, 0, out target);
                 // Do not grant a lease that would disappear on a quick restart.
                 Slot previous = _pool[known];
                 _pool[known] = new Slot { Key = key, Confirmed = true, Expires = now.AddSeconds(LeaseSeconds) };
@@ -579,13 +665,18 @@ public static class DshDhcp
                     _pool[known] = previous;
                     return null;
                 }
-                return Reply(p, clientId, 5, known, configured ? ci : Broadcast, out target);
+                return Reply(p, clientId, 5, known, out target);
             }
         }
 
-        private byte[] Reply(byte[] req, byte[] clientId, byte kind, int host, IPAddress address, out IPEndPoint target)
+        private byte[] Reply(byte[] req, byte[] clientId, byte kind, int host, out IPEndPoint target)
         {
-            target = new IPEndPoint(address, 68);
+            // RFC 2131 section 4.1: direct NAKs always use the limited broadcast.
+            // Before assignment UDP cannot select the client's link-layer
+            // address, so also use the permitted broadcast fallback for a
+            // clear B bit. Renewals and INFORM have an already verified ciaddr.
+            IPAddress ci = kind == 5 ? ReadIp(req, 12) : IPAddress.Any;
+            target = new IPEndPoint(ci.Equals(IPAddress.Any) ? IPAddress.Broadcast : ci, 68);
             if (kind == 2) _offers++;
             else if (kind == 5) _acks++;
             else _naks++;
@@ -593,8 +684,8 @@ public static class DshDhcp
             byte[] r = new byte[548];
             r[0] = 2; r[1] = 1; r[2] = 6;
             Array.Copy(req, 4, r, 4, 4);      // transaction ID
-            if (address.Equals(Broadcast)) r[10] = 0x80;
-            else address.GetAddressBytes().CopyTo(r, 12);
+            r[10] = (byte)(req[10] & 0x80);  // echo B independently of actual delivery
+            ci.GetAddressBytes().CopyTo(r, 12);
             if (host != 0) new byte[] { 192, 168, 137, (byte)host }.CopyTo(r, 16);
             Array.Copy(req, 28, r, 28, 6);    // chaddr
             Array.Copy(req, 236, r, 236, 4);  // magic cookie

@@ -15,13 +15,13 @@ $sourceZip = Join-Path $OutputDirectory 'PPPoE-Hotspot-Source.zip'
 $manifest = Join-Path $OutputDirectory 'SHA256SUMS.txt'
 $public = @(
     'XMUT-hotspot.exe','Hotspot.cmd','README.md','README.en.md','LICENSE',
-    'win/Hotspot.cmd','win/Hotspot.ps1','win/Hotspot.xaml','win/Common.ps1','win/PanelInstance.ps1','win/Preflight.ps1',
+    'win/Hotspot.cmd','win/Hotspot.ps1','win/Hotspot.xaml','win/Common.ps1','win/PanelInstance.ps1','win/Preflight.ps1','win/Diagnostics.ps1',
     'win/Activate-Hotspot.ps1','win/NetworkState.ps1','win/Upstream.ps1',
     'win/Wireless.ps1','win/WifiRadio.cs','win/Recovery.ps1','win/RecoveryRules.ps1',
     'win/DhcpSrv.cs','win/NetAux.cs','win/RasBroadband.cs','win/WifiQr.cs',
     'win/hotspot_launch.ps1','win/hotspot_toggle.ps1',
     'docs/client-android.md','docs/client-ios.md','docs/performance.md',
-    'docs/logo.svg','docs/window.png'
+    'docs/logo.svg','docs/cover.svg','docs/download.svg','docs/window.png'
 )
 $extra = @(
     'Build-StudentBundle.ps1','Build-Launcher.ps1','MAINTAINERS.md','CONTRIBUTING.md','SECURITY.md','CHANGELOG.md',
@@ -30,7 +30,7 @@ $extra = @(
     '.github/ISSUE_TEMPLATE/bug_report.md','.github/ISSUE_TEMPLATE/feature_request.md','.github/PULL_REQUEST_TEMPLATE.md',
     'tests/Test-Wireless.ps1','tests/Test-WifiRadio.ps1','tests/Test-WfdHardware.ps1',
     'tests/Test-Recovery.ps1','tests/Test-RecoveryRules.ps1','tests/Test-Launcher.ps1','tests/Test-Bundle.ps1',
-    'tests/Test-Preflight.ps1','tests/Test-Publisher.ps1','tests/Get-Compatibility.ps1','tests/Test-PanelLaunch.ps1',
+    'tests/Test-Preflight.ps1','tests/Test-Diagnostics.ps1','tests/Test-Publisher.ps1','tests/Get-Compatibility.ps1','tests/Test-PanelLaunch.ps1',
     '.gitignore','.gitattributes','tests/Run.ps1','tests/Test-Dhcp.ps1',
     'tests/Test-NetAux.ps1','tests/Test-NetworkState.ps1','tests/Test-RasBroadband.ps1',
     'tests/Test-Settings.ps1','tests/Test-Upstream.ps1','tests/Test-Session.ps1','tests/Test-WifiQr.ps1'

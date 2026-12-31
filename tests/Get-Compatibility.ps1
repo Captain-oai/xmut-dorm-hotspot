@@ -1,11 +1,11 @@
 ﻿#requires -Version 5.1
-# Local inventory for a candidate test. No network changes, identifiers,
+# Local inventory for compatibility testing. No network changes, identifiers,
 # network names, paths, configuration files or event log data are collected.
 param([string]$WindowsZip)
 $ErrorActionPreference = 'Stop'
 $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuild,UBR
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-$sha = if ($WindowsZip) { (Get-FileHash -Algorithm SHA256 -LiteralPath $WindowsZip).Hash } else { '未提供候选包' }
+$sha = if ($WindowsZip) { (Get-FileHash -Algorithm SHA256 -LiteralPath $WindowsZip).Hash } else { '未提供 Windows ZIP' }
 $adapters = @(Get-NetAdapter -Physical -IncludeHidden -ErrorAction Stop | Where-Object {
     $_.InterfaceType -eq 71 -or $_.NdisPhysicalMedium -in 1,9
 } | ForEach-Object {

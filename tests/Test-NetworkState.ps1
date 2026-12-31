@@ -20,7 +20,7 @@ function Assert-Failure([scriptblock]$Action, $Pattern) {
 function New-TestSession {
     $script:fake = @{
         Adapter = [pscustomobject]@{ InterfaceIndex=5; Name='Local* 10'; InterfaceGuid='{04e06104-34fd-46e4-a6c7-6835aebbd0ab}'; Status='Up'; InterfaceDescription='Microsoft Wi-Fi Direct Virtual Adapter'; NetLuid=$null }
-        UplinkGuid = '{de72cf4a-2580-4bf7-8478-0c67a02f1e03}'; UplinkIndex = 9; History = @()
+        UplinkGuid = '{de72cf4a-2580-4bf7-8478-0c67a02f1e03}'; UplinkIndex = 9; History = @(); PppWrites = @()
         Links = @{
             5 = [pscustomobject]@{ InterfaceIndex=5; InterfaceAlias='Local* 10'; ConnectionState='Connected'; Dhcp='Enabled'; Forwarding='Disabled' }
             9 = [pscustomobject]@{ InterfaceIndex=9; InterfaceAlias='Test PPP'; ConnectionState='Connected'; Dhcp='Disabled'; Forwarding='Disabled' }
@@ -32,12 +32,16 @@ function New-TestSession {
         PendingReads = 0; StoppedReads = 0; ReleaseReads = 0; FreeSamples = 0
         Reclaim = $false; NatAttempts = 0; LegacyStops = 0
         FailRule = 0; FailureOnStop = $false; BadBinding = $false
+        Changes=@(); Cancelled=$false; Checks=0
     }
     $session = New-HotspotNetworkState -HotspotIndex 5 -UpstreamIndex 9
+    $session.UpstreamAlias = $fake.Links[9].InterfaceAlias
+    $session.UpstreamGuid = $fake.UplinkGuid
     $session.Program = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
     return $session
 }
 function Get-NetAdapter($InterfaceIndex) {
+    if ($fake.ReadFailures -gt 0) { $fake.ReadFailures--; throw 'temporary provider read failure' }
     @($fake.Adapter,$fake.Replacement) | Where-Object { $_ -and (!$InterfaceIndex -or $_.InterfaceIndex -eq $InterfaceIndex) }
 }
 function Get-NetNat {
@@ -48,7 +52,10 @@ function Get-NetNat {
     }
 }
 function Get-NetRoute { $fake.Routes }
-function Get-NetIPAddress { $fake.Addresses }
+function Get-NetIPAddress {
+    if ($fake.OnReadAddress) { & $fake.OnReadAddress }
+    $fake.Addresses
+}
 function Get-NetIPInterface {
     param($InterfaceIndex)
     if (-not $InterfaceIndex) { return $fake.Links.Values }
@@ -63,7 +70,10 @@ function Set-NetIPInterface {
         if ($Forwarding -eq 'Enabled') {
             $target = if ($InterfaceIndex -eq 5) { 'Hotspot' } else { 'Upstream' }
             Assert-Test ($fake.Stage -ceq "Forward$target") 'write intent before changing forwarding'
+            $fake.Changes += "Forward$target"
+            if ($fake.OnApply) { & $fake.OnApply "Forward$target" }
         }
+        if ($InterfaceIndex -ne 5) { $fake.PppWrites += $Forwarding }
         $fake.Links[$InterfaceIndex].Forwarding = $Forwarding
         if ($Forwarding -eq 'Enabled' -and $fake.ThrowAfter -eq $fake.Stage) { throw 'late provider failure' }
     }
@@ -72,6 +82,8 @@ function New-NetIPAddress {
     param($InterfaceIndex, $IPAddress, $PrefixLength, $PolicyStore)
     Assert-Test ($PolicyStore -eq 'ActiveStore' -and $InterfaceIndex -eq 5) 'temporary address on AP only'
     if (!$fake.SeedAddress) { Assert-Test ($fake.Stage -ceq 'Address') 'record before gateway and DHCP changes' }
+    $fake.Changes += 'Address'
+    if ($fake.OnApply) { & $fake.OnApply 'Address' }
     $fake.Links[$InterfaceIndex].Dhcp = 'Disabled'
     $fake.Addresses += [pscustomobject]@{
         InterfaceIndex=$InterfaceIndex; IPAddress=$IPAddress; PrefixLength=$PrefixLength; AddressState='Preferred'
@@ -97,6 +109,8 @@ function Set-HotspotStoredValue([string]$Value) {
     $fake.Checkpoint = $record.Instance
     $fake.Journal = $Value
     $fake.History += $record
+    if ($fake.SwitchAt -eq $record.Stage) { $fake.UplinkGuid = [guid]::NewGuid().ToString('B') }
+    if ($fake.OnJournal) { & $fake.OnJournal $record.Stage }
 }
 function Get-ActiveWfd { }
 function Get-HotspotRecoveryRules($Id) { Get-NetFirewallRule -PolicyStore PersistentStore -Name "DSH-$Id-*" }
@@ -107,6 +121,7 @@ function New-NetNat {
     [CmdletBinding()]
     param($Name, $InternalIPInterfaceAddressPrefix)
     $fake.NatAttempts++
+    $fake.Changes += 'Nat'
     if ($fake.IcsStops) {
         Assert-Test (!$fake.Busy.Count -and $fake.FreeSamples -ge 2) 'verify stable port release before creating NAT'
     }
@@ -132,7 +147,10 @@ function Get-NetFirewallRule {
         foreach ($id in $fake.Rules.Keys) {
             if ($id -like $Name) { [pscustomobject]@{Name=$id} }
         }
-    } else { $fake.Legacy }
+    } else {
+        if ($fake.CancelDuringLookup -and $fake.Approved) { $fake.Cancelled = $true }
+        $fake.Legacy
+    }
 }
 function Get-NetFirewallAddressFilter { [pscustomobject]@{ LocalAddress='Any'; RemoteAddress='Any' } }
 function Get-NetFirewallPortFilter { [pscustomobject]@{ Protocol='UDP'; LocalPort='67'; RemotePort='Any' } }
@@ -151,6 +169,7 @@ function Disable-NetFirewallRule {
     param($Name, $PolicyStore)
     Assert-Test ($fake.Stage -ceq 'Legacy') 'record before legacy migration'
     Assert-Test ($PolicyStore -eq 'PersistentStore') 'only disable local legacy rules'
+    $fake.Changes += 'Legacy'
     $fake.Disabled += $Name
 }
 function New-NetFirewallRule {
@@ -166,6 +185,7 @@ function New-NetFirewallRule {
         Assert-Test ($RemoteAddress -eq '192.168.137.0/24' -and $LocalAddress -eq '192.168.137.1') 'optional rule address scope'
         Assert-Test (($LocalPort -eq 53 -and $Protocol -eq 'UDP') -or ($LocalPort -eq 8080 -and $Protocol -eq 'TCP')) 'optional service'
     }
+    $fake.Changes += "Rule$LocalPort"
     $fake.Rules[$Name] = $LocalPort
     if ($fake.ThrowAfter -eq 'Rules') { throw 'late provider failure' }
     $binding = if ($fake.NumericBinding) { $fake.NumericBinding } else { 'Local* 10' }
@@ -230,6 +250,7 @@ function Invoke-CimMethod {
     [CmdletBinding()]
     param($InputObject, [string]$MethodName, $Arguments)
     $fake.IcsStops++
+    $fake.Changes += 'PauseIcs'
     Assert-Test ($fake.Stage -ceq 'PauseIcs') 'record consented pause before sending the service request'
     $fake.StopPids += $InputObject.ProcessId
     Assert-Test ($InputObject.IsDouble -and $InputObject.Name -eq 'SharedAccess' -and
@@ -292,7 +313,7 @@ $localNames = @($ast.FindAll({param($n) $n -is [Management.Automation.Language.F
 foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]}, $true)) {
     $name = $cmd.GetCommandName()
     if ($name -in $localNames -or $name -in @('Write-Warning','Out-Null','Where-Object','Test-HotspotWfdAdapter','Test-HotspotRuleBinding','Save-HotspotRecoveryRecord','Clear-HotspotRecoveryRecord')) { continue }
-    if ($cmd.Extent.Text -eq '& $ConfirmIcsPause') { continue } # Only test-owned callbacks below.
+    if ($cmd.Extent.Text -cin '& $ConfirmIcsPause','& $ShouldStop') { continue } # Only test-owned callbacks below.
     $resolved = Get-Command -Name $name -ErrorAction Stop
     Assert-Test ($resolved.CommandType -eq 'Function' -and $resolved.ScriptBlock.File -eq $PSCommandPath) "missing offline double: $name"
 }
@@ -384,6 +405,7 @@ Assert-Test ($state.Restored -and $fake.Addresses.Count -eq 1 -and $fake.Address
 $fake.FailRule = 0
 foreach ($pass in 1..2) {
     $state = New-HotspotNetworkState -HotspotIndex 5 -UpstreamIndex 9
+    $state.UpstreamGuid = $fake.UplinkGuid
     Enable-HotspotNetwork $state
     Assert-Test ($fake.Addresses.Count -eq 2 -and $fake.Rules.Count -eq 1) 'repeated activation with disconnected WFD'
     Restore-HotspotNetwork $state
@@ -408,6 +430,9 @@ foreach ($invalid in 'Invalid','Duplicate') {
 }
 Assert-HotspotAvailable $state
 $fake.Links[9].ConnectionState = 'Disconnected'
+$evidence = @{}
+Assert-Failure { Assert-HotspotSubnetAvailable $state -Evidence $evidence } '上联网卡已断开'
+Assert-Test ($evidence.ReasonCode -ceq 'UplinkConflict') 'separate uplink change from subnet conflict'
 Assert-Failure { Enable-HotspotNetwork $state } '上联网卡已断开'
 Assert-Test ($state.Restored -and !$fake.Nat -and !$fake.Rules.Count) 'lost upstream caught before mutation'
 
@@ -539,6 +564,72 @@ Enable-HotspotNetwork $state
 $fake.Links.Remove(9)
 Restore-HotspotNetwork $state
 Assert-Test ($state.Restored -and !$fake.Rules.Count) 'vanished PPP interface does not block reconnect'
+$fake.UplinkIndex = 23
+$fake.UplinkGuid = [guid]::NewGuid().ToString('B')
+$fake.Links[23] = [pscustomobject]@{ InterfaceIndex=23; InterfaceAlias='Test PPP'; ConnectionState='Connected'; Forwarding='Disabled' }
+$reconnected = New-HotspotNetworkState 5 23
+$reconnected.UpstreamGuid = $fake.UplinkGuid
+Enable-HotspotNetwork $reconnected
+Restore-HotspotNetwork $reconnected
+Assert-Test ($reconnected.Restored -and !$fake.Journal -and $fake.Links[23].Forwarding -eq 'Disabled' -and
+    ($fake.PppWrites -join ',') -eq 'Enabled,Enabled,Disabled') 'new PPP index and GUID on reconnect'
+
+# The verified PPP can disappear before Enable reads its first adapter.
+# Never adopt the new occupant even if alias, index and address match.
+foreach ($original in 'missing','known') {
+    $state = New-TestSession
+    if ($original -eq 'missing') { $state.UpstreamGuid = '' }
+    $fake.UplinkGuid = [guid]::NewGuid().ToString('B')
+    Assert-Failure { Enable-HotspotNetwork $state } '宽带.*身份|宽带连接已变化'
+    Assert-Test (!$fake.History.Count -and !$fake.PppWrites.Count -and !$fake.NatAttempts -and
+        !$fake.Addresses.Count -and !$fake.IcsStops) "replacement before Enable, original ID=$original"
+}
+$state = New-TestSession
+$state.UpstreamGuid = ''
+$fake.Links[9].Forwarding = 'Enabled'
+Enable-HotspotNetwork $state
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$state.UpstreamGuid -and !$fake.PppWrites.Count) 'no late adoption for pre-enabled PPP'
+
+# With no initial ID a later occupant of the same index and alias cannot be
+# distinguished from the original. No unrelated interface may be written.
+foreach ($missingId in '','{00000000-0000-0000-0000-000000000000}') {
+    $state = New-TestSession
+    $fake.UplinkGuid = $missingId
+    $fake.SwitchAt = 'NatCreated'
+    Assert-Failure { Enable-HotspotNetwork $state } '宽带.*身份'
+    Assert-Test ($state.Restored -and !$fake.History.Count -and !$fake.PppWrites.Count -and !$fake.IcsStops -and
+        !$fake.NatAttempts -and !$fake.Addresses.Count) 'unidentified uplink must fail before changes'
+    $state = New-TestSession
+    $fake.UplinkGuid = $missingId
+    $fake.Links[9].Forwarding = 'Enabled'
+    Enable-HotspotNetwork $state
+    $fake.UplinkGuid = [guid]::NewGuid().ToString('B')
+    Restore-HotspotNetwork $state
+    Assert-Test ($state.Restored -and !$fake.Journal -and !$fake.PppWrites.Count -and
+        $fake.Links[9].Forwarding -eq 'Enabled') 'pre-enabled forwarding needs no uplink write'
+}
+$state = New-TestSession
+$fake.SwitchAt = 'ForwardUpstream'
+Assert-Failure { Enable-HotspotNetwork $state } '宽带连接已变化'
+Assert-Test (!$fake.PppWrites.Count -and !$fake.Nat -and !$fake.Rules.Count -and
+    $fake.Links[9].Forwarding -eq 'Disabled') 'recheck identity after writing the intent'
+foreach ($lost in 'original','current') {
+    $state = New-TestSession
+    Enable-HotspotNetwork $state
+    if ($lost -eq 'original') {
+        # Simulate an earlier host that allowed forwarding without an ID.
+        $state.UpstreamGuid = ''
+        Save-HotspotRecoveryRecord $state 'Ready'
+        $fake.UplinkGuid = [guid]::NewGuid().ToString('B')
+    } else { $fake.UplinkGuid = '' }
+    $raw = $fake.Journal
+    Restore-HotspotNetwork $state
+    Assert-Test (!$state.Restored -and $fake.Journal -ceq $raw -and $fake.PppWrites.Count -eq 1 -and
+        $fake.Links[9].Forwarding -eq 'Enabled') "no rollback with missing $lost PPP ID"
+    Assert-Failure { Invoke-HotspotRecovery } '仍需检查'
+    Assert-Test ($fake.Journal -ceq $raw -and $fake.PppWrites.Count -eq 1) "no retirement with missing $lost PPP ID"
+}
 $state = New-TestSession
 Enable-HotspotNetwork $state
 $fake.FailureOnStop = $true
@@ -635,6 +726,12 @@ foreach ($stage in 'PauseIcs','IcsPaused','Address','AddressAdded','Nat','NatCre
     Invoke-HotspotRecovery
     Assert-Test (!$fake.Journal) "retire only after rechecking $stage"
 }
+$state = New-TestSession
+Enable-HotspotNetwork $state
+$fake.Links.Clear()
+Assert-Failure { Invoke-HotspotRecovery } '仍需检查'
+Assert-Test ($fake.Journal -and $fake.Addresses.Count) 'empty IPv4 snapshot cannot confirm cleanup'
+
 # A rename cannot retire a pending record. Conversely, a replacement with a
 # different GUID is unrelated even if both its index and alias were reused.
 foreach ($change in 'renameAP','renamePPP','replaceAP','replacePPP','unknownAP','unknownPPP') {
@@ -689,6 +786,16 @@ foreach ($kind in 'Gateway','Dhcp','Hotspot','Upstream') {
             $fake.Replacement = [pscustomobject]@{ InterfaceIndex=$old; InterfaceGuid=[guid]::NewGuid().ToString('B') }
             $fake.Links[$old] = [pscustomobject]@{ InterfaceIndex=$old; InterfaceAlias='Other'; Dhcp='Disabled'; Forwarding='Enabled' }
         }
+        $before = ConvertTo-Json @($fake.Links.Values + $fake.Addresses) -Compress
+        $apGuid = $fake.Adapter.InterfaceGuid
+        $pppGuid = $fake.UplinkGuid
+        if ($old -eq 5) { $fake.Adapter.InterfaceGuid = $null } else { $fake.UplinkGuid = '' }
+        Assert-Test ((Get-HotspotRecoveryHint) -match '仍需检查') "anonymous moved $kind, reuse=$reuse"
+        Assert-Failure { Invoke-HotspotRecovery } '仍需检查'
+        Assert-Test ($fake.Journal -ceq $raw -and
+            (ConvertTo-Json @($fake.Links.Values + $fake.Addresses) -Compress) -ceq $before) "retain anonymous $kind, reuse=$reuse"
+        $fake.Adapter.InterfaceGuid = $apGuid
+        $fake.UplinkGuid = $pppGuid
         $fake.Links[77] = [pscustomobject]@{ InterfaceIndex=77; InterfaceAlias='Other VPN'; Forwarding='Enabled' }
         $before = ConvertTo-Json @($fake.Links.Values + $fake.Addresses) -Compress
         Assert-Test ((Get-HotspotRecoveryHint) -match '仍需检查') "preview after $kind renumbering, reuse=$reuse"
@@ -708,9 +815,13 @@ $fake.UplinkIndex = 23
 $fake.Links[23] = $fake.Links[9]
 $fake.Links[23].InterfaceIndex = 23
 $fake.Links.Remove(9)
-foreach ($attempt in 1,2) {
-    Restore-HotspotNetwork $state
-    Assert-Test (!$state.Restored -and $fake.Journal -and $fake.Links[23].Forwarding -eq 'Enabled') "renumbered PPP is not a disconnection on attempt $attempt"
+foreach ($missing in $true,$false) {
+    $fake.UplinkGuid = if ($missing) { '' } else { $state.UpstreamGuid }
+    $fake.Links[23].InterfaceAlias = if ($missing) { 'Renumbered PPP' } else { $state.UpstreamAlias }
+    foreach ($attempt in 1,2) {
+        Restore-HotspotNetwork $state
+        Assert-Test (!$state.Restored -and $fake.Journal -and $fake.Links[23].Forwarding -eq 'Enabled') "renumbered PPP attempt $attempt, missing GUID=$missing"
+    }
 }
 $fake.Links[23].Forwarding = 'Disabled'
 Restore-HotspotNetwork $state
@@ -733,5 +844,171 @@ foreach ($change in 'unplugged','guid','luid','upstream','prefix','foreignAddres
     Assert-Test (!$state.Restored -and $fake.Journal -and !$fake.Nat -and !$fake.Rules.Count) "retain record for $change"
     if ($change -eq 'upstream') { Assert-Test ($fake.Links[9].Forwarding -eq 'Enabled') 'protect recycled PPP interface' }
     else { Assert-Test ($fake.Addresses.Count -and $fake.Links[5].Dhcp -eq 'Disabled') "protect adapter and DHCP for $change" }
+}
+# An adapter can be replaced or reconfigured while the intent is being
+# persisted. Revalidate the full identity and expected value before the call.
+function Set-TestReplacement {
+    $fake.Adapter = $fake.Adapter.PSObject.Copy()
+    $fake.Adapter.InterfaceGuid = [guid]::NewGuid().ToString('B')
+    $fake.Links[5] = $fake.Links[5].PSObject.Copy()
+    $fake.Links[5].Dhcp = 'Enabled'
+    $fake.Links[5].Forwarding = 'Disabled'
+    $fake.Addresses = @()
+}
+foreach ($checkpoint in 'Address','ForwardHotspot') {
+    foreach ($change in 'guid','luid','alias','down','disconnected','setting') {
+        $state = New-TestSession
+        $fake.Adapter.NetLuid = [uint64]19984723363151872
+        $fake.OnJournal = {
+            param($stage)
+            if ($stage -ne $checkpoint) { return }
+            switch ($change) {
+                'guid' { Set-TestReplacement }
+                'luid' { $fake.Adapter.NetLuid++ }
+                'alias' { $fake.Links[5].InterfaceAlias = 'Different' }
+                'down' { $fake.Adapter.Status = 'Down' }
+                'disconnected' { $fake.Links[5].ConnectionState = 'Disconnected' }
+                'setting' {
+                    if ($stage -eq 'Address') { $fake.Links[5].Dhcp = 'Disabled' }
+                    else { $fake.Links[5].Forwarding = 'Enabled' }
+                }
+            }
+        }
+        Assert-Failure { Enable-HotspotNetwork $state } '热点网卡已变化'
+        Assert-Test ($fake.Changes -notcontains $checkpoint -and !$fake.Nat -and !$fake.Rules.Count) "no stale $checkpoint write: $change"
+        if ($change -eq 'guid') {
+            Assert-Test (!$fake.Addresses.Count -and $fake.Links[5].Dhcp -eq 'Enabled' -and
+                $fake.Links[5].Forwarding -eq 'Disabled') "replacement left intact at $checkpoint"
+        } elseif ($change -eq 'setting') {
+            if ($checkpoint -eq 'Address') { Assert-Test ($fake.Links[5].Dhcp -eq 'Disabled') 'never roll back another DHCP change' }
+            else { Assert-Test ($fake.Links[5].Forwarding -eq 'Enabled') 'never roll back another forwarding change' }
+        }
+    }
+}
+$state = New-TestSession
+$fake.OnJournal = {
+    param($stage)
+    if ($stage -eq 'Address') { $fake.Addresses = @([pscustomobject]@{InterfaceIndex=5;IPAddress='192.168.137.1';PrefixLength=24}) }
+}
+Assert-Failure { Enable-HotspotNetwork $state } '已有新地址'
+Assert-Test (!$fake.Changes.Count -and $fake.Addresses.Count -eq 1) 'a gateway created by another program is not ours'
+
+# A provider call is not atomic with a PowerShell identity check. A change
+# inside it must remain visible after a fresh invocation, even on an error.
+foreach ($checkpoint in 'Address','ForwardHotspot','ForwardUpstream') {
+    foreach ($lateFailure in $false,$true) {
+        $state = New-TestSession
+        if ($lateFailure) { $fake.ThrowAfter = $checkpoint }
+        $fake.OnApply = {
+            param($stage)
+            if ($stage -ne $checkpoint) { return }
+            if ($stage -eq 'ForwardUpstream') { $fake.UplinkGuid = [guid]::NewGuid().ToString('B') }
+            else { Set-TestReplacement }
+        }
+        Assert-Failure { Enable-HotspotNetwork $state } '写入归属'
+        $prior = $fake.Journal
+        Assert-Test (!$state.Restored -and (Get-HotspotRecoveryRecord).UnverifiedWrite -and !$fake.Nat -and !$fake.Rules.Count) "persist unverified $checkpoint target, exception=$lateFailure"
+        Assert-Failure { Invoke-HotspotRecovery -PassThru } '人工核对'
+        Assert-Test ($fake.Journal -ceq $prior) "never silently retire uncertain $checkpoint target"
+    }
+}
+
+# If the process disappears inside a write, only its original intent may
+# have been flushed. A reused index with the changed setting is inconclusive.
+foreach ($checkpoint in 'Address','ForwardHotspot','ForwardUpstream') {
+    $state = New-TestSession
+    Enable-HotspotNetwork $state
+    $intent = $fake.History | Where-Object { $_.Stage -ceq $checkpoint }
+    $fake.Journal = ConvertTo-Json -InputObject $intent -Compress -Depth 3
+    $fake.Rules.Clear()
+    $fake.Nat = $null
+    $fake.Links[9].Forwarding = 'Disabled'
+    Set-TestReplacement
+    if ($checkpoint -eq 'Address') {
+        $fake.Links[5].Dhcp = 'Disabled'
+    } elseif ($checkpoint -eq 'ForwardHotspot') { $fake.Links[5].Forwarding = 'Enabled' }
+    else {
+        $fake.UplinkGuid = [guid]::NewGuid().ToString('B')
+        $fake.Links[9].Forwarding = 'Enabled'
+    }
+    Assert-Failure { Invoke-HotspotRecovery -PassThru } '仍需检查'
+    Assert-Test ([bool]$fake.Journal) "preserve intent after in-call interruption at $checkpoint"
+    $fake.Links[5].Dhcp = 'Enabled'
+    $fake.Links[5].Forwarding = $fake.Links[9].Forwarding = 'Disabled'
+    Assert-Test ((Invoke-HotspotRecovery -PassThru) -ceq 'Completed' -and !$fake.Journal) "stable review after interruption at $checkpoint"
+}
+$state = New-TestSession
+$fake.OnApply = { param($stage) if ($stage -eq 'Address') { $fake.ReadFailures = 2 } }
+Enable-HotspotNetwork $state
+Restore-HotspotNetwork $state
+Assert-Test ($state.Restored -and !$state.UnverifiedWrite -and !$fake.Journal) 'temporary provider read errors do not permanently block startup'
+
+# The same GUID moves after Get-NetIPInterface and Get-NetAdapter but
+# before Get-NetIPAddress. Test both an unused and a previously occupied ID.
+foreach ($reuse in $false,$true) {
+    $state = New-TestSession
+    $fake.Links[5].Dhcp = 'Disabled'
+    Enable-HotspotNetwork $state
+    $fake.Links[5].Forwarding = $fake.Links[9].Forwarding = 'Disabled'
+    $fake.Adapter.Status = $fake.Links[5].ConnectionState = 'Disconnected'
+    if ($reuse) {
+        $fake.Links[23] = [pscustomobject]@{InterfaceIndex=23; InterfaceAlias='Other'; Forwarding='Disabled'; Dhcp='Enabled'}
+        $fake.Replacement = [pscustomobject]@{InterfaceIndex=23; InterfaceGuid=[guid]::NewGuid().ToString('B'); Name='Other'}
+    }
+    $fake.OnReadAddress = {
+        $fake.OnReadAddress = $null
+        $fake.Replacement = $null
+        $fake.Links[23] = $fake.Links[5].PSObject.Copy()
+        $fake.Links[23].InterfaceIndex = 23
+        $fake.Links.Remove(5)
+        $fake.Adapter = $fake.Adapter.PSObject.Copy()
+        $fake.Adapter.InterfaceIndex = $fake.Addresses[0].InterfaceIndex = 23
+    }
+    $prior = $fake.Journal
+    Assert-Failure { Invoke-HotspotRecovery -PassThru } '仍需检查'
+    Assert-Test ($fake.Journal -ceq $prior -and $fake.Addresses[0].InterfaceIndex -eq 23) "preserve gateway after mid-query move, reuse=$reuse"
+    $fake.Addresses = @()
+    Assert-Test ((Invoke-HotspotRecovery -PassThru) -ceq 'Completed' -and !$fake.Journal) 'retire after stable recheck'
+}
+
+# The stop request may be received after an affirmative consent. Observe
+# actual mutating calls, not just the final state after compensating cleanup.
+$shouldStop = { $fake.Checks++; return $fake.Cancelled }
+$legacyRule = [pscustomobject]@{
+    Name=[guid]::NewGuid().ToString('B'); DisplayName='DSH-Hotspot-DHCP'; Enabled='True'
+    Action='Allow'; Direction='Inbound'; Profile='Any'; PolicyStoreSourceType='Local'; EdgeTraversalPolicy='Block'
+}
+$state = New-TestSession
+$fake.Busy = @($occupied)
+$fake.Legacy = @($legacyRule)
+$fake.CancelDuringLookup = $true
+$cancelled = $false
+try { Enable-HotspotNetwork $state -ShouldStop $shouldStop -ConfirmIcsPause { $fake.Approved = $true; return $true } }
+catch { $cancelled = $_.Exception.GetBaseException() -is [OperationCanceledException] }
+Assert-Test ($cancelled -and $fake.Checks -and $fake.Cancelled -and !$fake.Changes.Count -and !$fake.Journal -and $state.Restored) 'cancel during a slow query prevents all network changes'
+foreach ($checkpoint in 'PauseIcs','IcsPaused','SecondPause','Legacy','Address','AddressAdded','Nat','NatCreated','ForwardHotspot','ForwardUpstream','Rules','SecondRule') {
+    $state = New-TestSession
+    $fake.Busy = @($occupied)
+    if ($checkpoint -eq 'Legacy') { $fake.Legacy = @($legacyRule) }
+    if ($checkpoint -eq 'SecondPause') { $fake.IcsMode = 'ReclaimOnce' }
+    $fake.OnJournal = {
+        param($stage)
+        if ($stage -eq $checkpoint -or ($checkpoint -eq 'SecondPause' -and $stage -eq 'PauseIcs' -and $fake.IcsStops -eq 1)) {
+            $fake.BeforeCancel = $fake.Changes -join ','
+            $fake.Cancelled = $true
+        }
+    }
+    $stop = {
+        if (!$fake.Cancelled -and $checkpoint -eq 'SecondRule' -and $fake.Rules.Count) {
+            $fake.BeforeCancel = $fake.Changes -join ','
+            $fake.Cancelled = $true
+        }
+        return $fake.Cancelled
+    }
+    Assert-Failure { Enable-HotspotNetwork $state -EnableDns -AllowIcsPause -ShouldStop $stop } '已取消启动热点'
+    Assert-Test ($fake.Cancelled -and ($fake.Changes -join ',') -ceq $fake.BeforeCancel -and !$fake.Disabled.Count) "zero new changes after cancellation at $checkpoint"
+    Assert-Test ($state.Restored -and !$fake.Journal -and !$fake.Rules.Count -and !$fake.Nat -and !$fake.Addresses.Count -and
+        $fake.Links[5].Dhcp -eq 'Enabled' -and $fake.Links[5].Forwarding -eq 'Disabled' -and
+        $fake.Links[9].Forwarding -eq 'Disabled' -and $fake.Ics -eq 'Running') "cancelled setup rolls back at $checkpoint"
 }
 Write-Output 'NetworkState offline tests passed.'

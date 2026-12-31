@@ -81,7 +81,7 @@ Assert-RecoveryTest (!$errors) 'PowerShell syntax'
 foreach ($cmd in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)) {
     $name = $cmd.GetCommandName()
     if ($name -in 'Assert-HotspotRecoveryFields','Get-HotspotRecoveryRules','Test-HotspotRuleBinding',
-                  'Resolve-HotspotInterfaceAlias','Where-Object','Out-Null') { continue }
+                  'Resolve-HotspotInterfaceAlias','Where-Object','Out-Null','Assert-HotspotStartAllowed') { continue }
     if ($name -eq 'Add-Type') {
         $owner = $cmd.Parent
         while ($owner -and $owner -isnot [Management.Automation.Language.FunctionDefinitionAst]) {
@@ -106,6 +106,19 @@ function Assert-RecoveryDenied([hashtable]$Params, [string]$Label, [string]$Reas
     catch { $caught = $_.Exception.Message }
     Assert-RecoveryTest ($caught.Contains($Reason) -and !$fake.Removed.Count) "$Label ($caught)"
 }
+
+# Test cancellation between two prior-session rule removals. Never
+# interrupt normal rollback of the current session.
+$network = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\win\NetworkState.ps1'),[ref]$tokens,[ref]$errors)
+$guard = $network.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-HotspotStartAllowed'},$false)
+. ([scriptblock]::Create($guard.Extent.Text))
+Reset-RecoveryMocks
+$cancelled = $false
+try { Remove-HotspotRecoveryRules @record -ShouldStop { $fake.Removed.Count -eq 1 } }
+catch [OperationCanceledException] { $cancelled = $true }
+Assert-RecoveryTest ($cancelled -and $fake.Removed.Count -eq 1 -and $fake.Rules.Count -eq 2) 'cancel pending prior-session removals'
+Remove-HotspotRecoveryRules @record
+Assert-RecoveryTest ($fake.Removed.Count -eq 3 -and !$fake.Rules.Count) 'recovery safely resumes'
 
 Reset-RecoveryMocks
 $other = New-FakeRecoveryRule 'DNS'

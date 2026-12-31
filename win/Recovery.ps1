@@ -62,6 +62,8 @@ function Get-HotspotRecoveryRecord($raw = (Get-HotspotStoredValue)) {
         foreach ($svc in $r.Services) {
             if ($svc -isnot [string] -or $svc -cnotin @('DHCP','DNS','Proxy')) { throw 'service' }
         }
+        if ($r.PSObject.Properties['UnverifiedWrite'] -and
+            ($r.Version -ne 2 -or $r.UnverifiedWrite -isnot [bool] -or !$r.UnverifiedWrite)) { throw 'uncertain identity' }
         if ($r.Version -eq 2) {
             if ($r.Name -cne (Get-HotspotNatName $r.Id) -or $r.Stage -isnot [string] -or
                 $r.Stage -cnotin 'PauseIcs','IcsPaused','Legacy','Address','AddressAdded','Nat','NatCreated','ForwardHotspot','ForwardUpstream','Rules','Ready' -or
@@ -105,6 +107,14 @@ function Save-HotspotRecoveryRecord($State, [string]$Stage) {
         UpstreamForwarded=$State.ForwardingChanges.ContainsKey($State.UpstreamIndex)
     }
     if ($State.NetLuid) { $record.NetLuid = [string]$State.NetLuid }
+    if ($State.UnverifiedWrite) {
+        # This may happen during rollback. Preserve the exact previous intent
+        # and resource identities, even after a partial in-memory cleanup.
+        if (!$State.Journaled -or !$previous) { throw '未找到可核对的写入记录。' }
+        $record = Get-HotspotRecoveryRecord $previous
+        if ($record.Id -cne $State.Id) { throw '热点恢复记录已变化，请重新检查。' }
+        $record | Add-Member -NotePropertyName UnverifiedWrite -NotePropertyValue $true -Force
+    }
     $raw = ConvertTo-Json -InputObject $record -Compress -Depth 3
     $null = Get-HotspotRecoveryRecord $raw
     Set-HotspotStoredValue $raw
@@ -116,7 +126,7 @@ function Save-HotspotRecoveryRecord($State, [string]$Stage) {
     $State.Journaled = $true
 }
 
-function Clear-HotspotRecoveryRecord([string]$Id, [string]$Expected, [switch]$AfterInterruption) {
+function Clear-HotspotRecoveryRecord([string]$Id, [string]$Expected, [switch]$AfterInterruption, [scriptblock]$ShouldStop) {
     $raw = Get-HotspotStoredValue
     $r = Get-HotspotRecoveryRecord $raw
     if (!$r) { return }
@@ -131,7 +141,7 @@ function Clear-HotspotRecoveryRecord([string]$Id, [string]$Expected, [switch]$Af
     }
     # A provider can throw after it applied a change, leaving the journal at
     # its pre-call stage. Do not treat missing success flags as a clean stop.
-    if ($AfterInterruption -or $r.Stage -cin 'PauseIcs','Address','ForwardHotspot','ForwardUpstream') {
+    if ($AfterInterruption -or $r.UnverifiedWrite -or $r.Stage -cin 'PauseIcs','Address','ForwardHotspot','ForwardUpstream') {
         $pending = @(Get-HotspotPendingReview $r)
         if ($pending.Count) {
             throw "上次热点退出后仍需检查$($pending -join '、')。为避免影响其他软件，已保留这些设置和恢复记录。请联系管理员核对后重试。"
@@ -140,6 +150,7 @@ function Clear-HotspotRecoveryRecord([string]$Id, [string]$Expected, [switch]$Af
     if (![string]::Equals((Get-HotspotStoredValue), $raw, [StringComparison]::Ordinal)) {
         throw '热点恢复记录已变化，请重新检查。'
     }
+    if ($ShouldStop) { Assert-HotspotStartAllowed $ShouldStop }
     Set-HotspotStoredValue ''
 }
 
@@ -169,12 +180,13 @@ function Assert-HotspotNatOwner($Nat, [string]$Name, [string]$Instance) {
     }
 }
 
-function Get-HotspotRecoveryPlan {
+function Get-HotspotRecoveryPlan([hashtable]$Evidence) {
     $raw = Get-HotspotStoredValue
     $record = Get-HotspotRecoveryRecord $raw
     $nats = @(Get-NetNat -ErrorAction Stop)
     if ($nats.Count) {
         if (!$record -or $nats.Count -ne 1 -or $nats[0].Name -cne $record.Name) {
+            if ($null -ne $Evidence) { $Evidence.ReasonCode = 'Conflict' }
             if ($nats.Count -eq 1 -and $nats[0].Name -eq 'DSHHotspot') {
                 throw '发现旧名称 DSHHotspot，无法确认归属。请先在旧版中关闭热点。若旧版已退出，请按排查指南核对，程序不会自动删除。'
             }
@@ -191,6 +203,7 @@ function Get-HotspotRecoveryPlan {
         throw '上次启动未进入防火墙配置阶段，已保留同名规则。'
     }
     if (($nats.Count -or $rules.Count) -and @(Get-ActiveWfd).Count) {
+        if ($null -ne $Evidence) { $Evidence.ReasonCode = 'Conflict' }
         throw '有活动的 Wi-Fi Direct 设备。请先关闭其他热点或投屏，再重试恢复。'
     }
     return [pscustomobject]@{ Record=$record; Raw=$raw; Nat=$nats[0]; RuleCount=$rules.Count }
@@ -201,75 +214,146 @@ function Get-HotspotRecoveryPlan {
 # of the expected value does not prove that another program hasn't set it.
 function Get-HotspotPendingReview($Record) {
     if ($Record.Version -ne 2) { return }
+    if ($Record.UnverifiedWrite) { '写入网卡的归属（需管理员人工核对）' }
     if (($Record.IcsPaused -or $Record.Stage -ceq 'PauseIcs') -and
         (Get-Service -Name SharedAccess -ErrorAction Stop).Status -ne 'Running') { '系统共享' }
     $address = $Record.AddressAdded -or $Record.Stage -ceq 'Address'
     $ap = $Record.HotspotForwarded -or $Record.Stage -ceq 'ForwardHotspot'
     $ppp = $Record.UpstreamForwarded -or $Record.Stage -ceq 'ForwardUpstream'
     if (!$address -and !$ap -and !$ppp) { return }
-    $links = @(Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)
-    # An interface may be renamed and renumbered together. Follow its GUID
-    # for read-only checks. An unknown identity at the old index is ambiguous.
-    $index = $Record.HotspotIndex
-    if ($address -or $ap) {
-        $cards = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
-        $same = @($cards | Where-Object { $_.InterfaceGuid -and [guid]$_.InterfaceGuid -eq [guid]$Record.HotspotGuid })
-        if ($same.Count -gt 1) { '热点网卡设置归属' }
-        elseif ($same.Count -eq 1) { $index = $same[0].InterfaceIndex }
-    }
-    $hotspot = $links | Where-Object { $_.InterfaceIndex -eq $index }
-    if ($hotspot -and ($address -or $ap)) {
-        $forwarded = $ap -and $hotspot.Forwarding -ne 'Disabled'
-        $assigned = $address -and (($Record.RestoreDhcp -and $hotspot.Dhcp -ne 'Enabled') -or
-            @(Get-HotspotAddresses @{HotspotIndex=$index} | Where-Object { $_.IPAddress -eq '192.168.137.1' }).Count)
-        if ($forwarded -or $assigned) {
-            $card = $cards | Where-Object { $_.InterfaceIndex -eq $index }
-            if (@($card).Count -ne 1 -or !$card.InterfaceGuid -or [guid]$card.InterfaceGuid -eq [guid]::Empty) {
-                '热点网卡设置归属'
-            } elseif ([guid]$card.InterfaceGuid -eq [guid]$Record.HotspotGuid) {
-                if ($forwarded) { '热点转发' }
-                if ($assigned) { '热点地址' }
-            }
-        }
-    }
-    if ($ppp) {
-        foreach ($link in $links) {
-            if ($link.Forwarding -eq 'Disabled') { continue }
-            $guid = Get-HotspotUplinkGuid $link.InterfaceIndex $link.InterfaceAlias
-            if (!$guid -or !$Record.UpstreamGuid) {
-                if ($link.InterfaceIndex -eq $Record.UpstreamIndex -or $link.InterfaceAlias -eq $Record.UpstreamAlias) { '宽带转发归属' }
-            } elseif ([guid]$guid -eq [guid]$Record.UpstreamGuid) { '宽带转发' }
-        }
+    # A clean result is only conclusive if a second, independent enumeration
+    # agrees. A provider may renumber an adapter between the link, card and
+    # address queries; a stable pre-existing renumbering is safe to inspect.
+    $first = @{}
+    $pending = @(Get-HotspotInterfaceReview $Record $address $ap $ppp $first)
+    if ($pending.Count) { return $pending }
+    $second = @{}
+    $pending = @(Get-HotspotInterfaceReview $Record $address $ap $ppp $second)
+    if ($pending.Count) { return $pending }
+    if ($first.Count -ne $second.Count) { '网卡设置归属'; return }
+    foreach ($key in $first.Keys) {
+        if (!$second.ContainsKey($key) -or $first[$key] -cne $second[$key]) { '网卡设置归属'; return }
     }
 }
 
-function Get-HotspotRecoveryHint {
+function Get-HotspotInterfaceReview($Record, [bool]$Address, [bool]$Ap, [bool]$Ppp, [hashtable]$Snapshot) {
+    $links = @(Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)
+    if (!$links.Count) { '网卡设置归属'; return }
+    # Neither an old index nor an alias can exclude a renamed, renumbered
+    # interface. Prefer an exact GUID. If it disappeared, inspect unidentified
+    # links for the recorded changes before retiring the journal.
+    $cards = @()
+    if ($address -or $ap) { $cards = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop) }
+    $hotspot = @()
+    $uplink = @()
+    $unknown = @()
+    foreach ($link in $links) {
+        $key = [string]$link.InterfaceIndex
+        if (!$key -or $Snapshot.ContainsKey($key)) { '网卡设置归属'; return }
+        $card = @($cards | Where-Object { $_.InterfaceIndex -eq $link.InterfaceIndex })
+        $Snapshot[$key] = "unknown|$($link.InterfaceAlias)"
+        if ($card.Count -gt 1 -or ($card.Count -and $card[0].Name -and $card[0].Name -ne $link.InterfaceAlias)) {
+            $unknown += $link
+            continue
+        }
+        $id = if ($card.Count -and $card[0].InterfaceGuid) { $card[0].InterfaceGuid }
+              else { Get-HotspotUplinkGuid $link.InterfaceIndex $link.InterfaceAlias }
+        $Snapshot[$key] = "$id|$($card.NetLuid)|$($link.InterfaceAlias)"
+        if (!$id -or [guid]$id -eq [guid]::Empty) { $unknown += $link }
+        elseif ([guid]$id -eq [guid]$Record.HotspotGuid) { $hotspot += $link }
+        elseif ($Record.UpstreamGuid -and [guid]$id -eq [guid]$Record.UpstreamGuid) { $uplink += $link }
+    }
+    if ($address -or $ap) {
+        if ($hotspot.Count -gt 1) { '热点网卡设置归属' }
+        $identified = $hotspot.Count -eq 1
+        $gateways = @()
+        if ($address) {
+            # Get-NetIPInterface and Get-NetIPAddress are separate snapshots.
+            # A missing IPv4 link cannot rule out a gateway on a moved adapter.
+            $gateways = @(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
+                Where-Object { $_.IPAddress -eq '192.168.137.1' })
+            foreach ($gateway in $gateways) {
+                if ($gateway.InterfaceIndex -in $links.InterfaceIndex) { continue }
+                $owner = @($cards | Where-Object { $_.InterfaceIndex -eq $gateway.InterfaceIndex })
+                if ($owner.Count -ne 1 -or !$owner[0].InterfaceGuid -or [guid]$owner[0].InterfaceGuid -eq [guid]::Empty -or
+                    [guid]$owner[0].InterfaceGuid -eq [guid]$Record.HotspotGuid) {
+                    '热点地址归属'
+                    break
+                }
+            }
+        }
+        # A crash inside a write can precede the post-call identity check.
+        # A replacement is never ours to alter. Its settings at the old
+        # index may still be evidence of the unconfirmed operation.
+        if ($Record.Stage -cin 'Address','ForwardHotspot' -and $Record.HotspotIndex -notin $hotspot.InterfaceIndex) {
+            $old = @($links | Where-Object { $_.InterfaceIndex -eq $Record.HotspotIndex })
+            if ($Record.Stage -ceq 'Address' -and ($Record.HotspotIndex -in $gateways.InterfaceIndex -or
+                ($Record.RestoreDhcp -and $old.Count -and $old[0].Dhcp -ne 'Enabled'))) { '热点地址归属' }
+            if ($Record.Stage -ceq 'ForwardHotspot' -and $old.Count -and $old[0].Forwarding -ne 'Disabled') { '热点转发归属' }
+        }
+        if (!$hotspot.Count) { $hotspot = $unknown }
+        foreach ($link in $hotspot) {
+            $forwarded = $ap -and $link.Forwarding -ne 'Disabled'
+            $assigned = $address -and (($Record.RestoreDhcp -and $link.Dhcp -ne 'Enabled') -or
+                $link.InterfaceIndex -in $gateways.InterfaceIndex)
+            if (!$identified -and ($forwarded -or $assigned)) { '热点网卡设置归属'; break }
+            if ($forwarded) { '热点转发' }
+            if ($assigned) { '热点地址' }
+        }
+    }
+    if ($ppp) {
+        # Older records can contain a write without the original GUID. A
+        # different GUID today cannot rule out an unrecorded original ID.
+        if ($Record.Stage -ceq 'ForwardUpstream' -and $Record.UpstreamIndex -notin $uplink.InterfaceIndex -and
+            @($links | Where-Object { $_.InterfaceIndex -eq $Record.UpstreamIndex -and $_.Forwarding -ne 'Disabled' }).Count) {
+            '宽带转发归属'
+        }
+        if (!$Record.UpstreamGuid) { $unknown = $links }
+        if ($uplink.Count -gt 1) { '宽带转发归属' }
+        elseif ($uplink.Count) {
+            if ($uplink[0].Forwarding -ne 'Disabled') { '宽带转发' }
+        } elseif (@($unknown | Where-Object { $_.Forwarding -ne 'Disabled' }).Count) { '宽带转发归属' }
+    }
+}
+
+function Get-HotspotRecoveryHint([hashtable]$Evidence) {
     # Never take the mutex or write anything in the unprivileged GUI.
     try {
-        $plan = Get-HotspotRecoveryPlan
+        $plan = Get-HotspotRecoveryPlan -Evidence $Evidence
         if ($plan) {
             $pending = @(Get-HotspotPendingReview $plan.Record)
+            if ($null -ne $Evidence) { $Evidence.ReasonCode = 'Recovery' }
             if ($pending.Count) { return "上次热点退出后仍需检查$($pending -join '、')，开启时将核对可恢复的配置。" }
-            return '检测到上次热点记录，开启时将先核对并自动恢复。'
+            return '检测到上次热点记录，可点“一键恢复”核对。正常开启时也会自动恢复能确认归属的 NAT 和临时防火墙规则。'
         }
         return ''
-    } catch [UnauthorizedAccessException] {
-        return '当前权限不足，开启时将以管理员权限核对共享配置。'
-    } catch [System.Security.SecurityException] {
-        return '当前权限不足，开启时将以管理员权限核对共享配置。'
     } catch {
-        if ($_.CategoryInfo.Category -in @('PermissionDenied','SecurityError') -or
-            $_.Exception.GetBaseException() -is [Microsoft.Management.Infrastructure.CimException]) {
+        # Explicit type checks keep non-security RuntimeExceptions unclassified
+        # even after Windows PowerShell optimizes a frequently reused handler.
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [UnauthorizedAccessException] -or $cause -is [System.Security.SecurityException]) {
+            if ($null -ne $Evidence) { $Evidence.ReasonCode = 'Permission' }
+            return '当前权限不足，开启时将以管理员权限核对共享配置。'
+        }
+        $denied = $_.CategoryInfo.Category -in @('PermissionDenied','SecurityError')
+        if ($denied -or $_.Exception.GetBaseException() -is [Microsoft.Management.Infrastructure.CimException]) {
+            if ($null -ne $Evidence) { $Evidence.ReasonCode = if ($denied) { 'Permission' } else { 'Unknown' } }
             return '当前无法完整读取网络配置，开启时将以管理员权限复查。'
         }
+        if ($null -ne $Evidence -and !$Evidence.ReasonCode) { $Evidence.ReasonCode = 'Unknown' }
         throw
     }
 }
 
-function Invoke-HotspotRecovery {
+function Invoke-HotspotRecovery([switch]$PassThru, [scriptblock]$ShouldStop) {
+    # Only automatic recovery during startup is cancellable. Always finish
+    # cleanup of the current session, and keep standalone recovery separate.
     # Called only by the elevated host under the machine mutex.
     $plan = Get-HotspotRecoveryPlan
-    if (!$plan) { return }
+    if (!$plan) {
+        if ($PassThru) { return 'NoRecord' }
+        return
+    }
     $record = $plan.Record
     # Re-read after the slower firewall queries. Never remove by prefix.
     if (![string]::Equals((Get-HotspotStoredValue), $plan.Raw, [StringComparison]::Ordinal) -or @(Get-ActiveWfd).Count) {
@@ -281,10 +365,13 @@ function Invoke-HotspotRecovery {
             throw '恢复过程中 WinNAT 已变化，保留原配置。'
         }
         Assert-HotspotNatOwner $list[0] $record.Name $record.Instance
+        if ($ShouldStop) { Assert-HotspotStartAllowed $ShouldStop }
         Remove-NetNat -InputObject $list[0] -Confirm:$false -ErrorAction Stop
     }
     if ($plan.RuleCount) {
-        Remove-HotspotRecoveryRules -Id $record.Id -Services $record.Services -Alias $record.Alias -Program $record.Program -NetLuid $record.NetLuid
+        if ($ShouldStop) { Assert-HotspotStartAllowed $ShouldStop }
+        Remove-HotspotRecoveryRules -Id $record.Id -Services $record.Services -Alias $record.Alias -Program $record.Program -NetLuid $record.NetLuid -ShouldStop $ShouldStop
     }
-    Clear-HotspotRecoveryRecord $record.Id $plan.Raw -AfterInterruption
+    Clear-HotspotRecoveryRecord $record.Id $plan.Raw -AfterInterruption -ShouldStop $ShouldStop
+    if ($PassThru) { return 'Completed' }
 }

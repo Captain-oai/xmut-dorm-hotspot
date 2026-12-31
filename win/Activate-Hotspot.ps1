@@ -1,5 +1,6 @@
 ﻿#requires -Version 5.1
-param([string]$OwnerSid, [ValidateRange(0,86400)][int]$HoldSeconds = 0, [switch]$UiConsent, [switch]$RecoverOnly)
+param([string]$OwnerSid, [ValidateRange(0,86400)][int]$HoldSeconds = 0, [switch]$UiConsent, [switch]$RecoverOnly,
+    [ValidatePattern('\A[a-f0-9]{32}\z')][string]$RequestId)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -14,8 +15,9 @@ function Set-HostStatus([string]$Phase, [string]$Message) {
     $script:Phase = $Phase
     $script:LastStatus = "$Phase/$script:Step"
     Write-HotspotJson 'state.json' ([ordered]@{
-        Session=$script:Session; Phase=$Phase; Message=$Message; Time=[DateTime]::UtcNow.ToString('o')
-        Step=$script:Step; Code=$script:FailureCode; Challenge=$script:IcsChallenge
+        Session=$script:Session; Cycle=$script:Cycle; Phase=$Phase; Message=$Message; Time=[DateTime]::UtcNow.ToString('o')
+        Step=$script:Step; Code=$script:FailureCode; Challenge=$script:IcsChallenge; RecoverOnly=[bool]$script:RecoverOnly
+        ConfigId=$script:activeConfigId; RequestId=$RequestId
     })
     # Keep only a small local log. Never persist credentials, SSIDs or device identifiers.
     if ($script:LastStatus -ne $previous -or $Phase -eq 'Error') {
@@ -31,22 +33,45 @@ function Set-HostStatus([string]$Phase, [string]$Message) {
     }
 }
 
-function Test-HostStop {
+function Read-ImmediateStopSignal {
+    [IO.File]::ReadAllText((Join-Path $script:AppHome 'stop.json'))
+}
+
+function Test-HostStop([switch]$Immediate) {
     if ([DateTime]::UtcNow -ge $script:Deadline) { return $true }
-    $request = Read-HotspotJson 'stop.json'
-    return ($request -and $request.Session -eq $script:Session)
+    if ($Immediate) {
+        # Never spend the JSON retry window between a network identity check
+        # and its write. Only a genuinely absent stop file means no request.
+        try {
+            $text = Read-ImmediateStopSignal
+            $request = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+            if (!$text.TrimStart().StartsWith('{') -or $request.Session -isnot [string] -or
+                $request.Session -cnotmatch '\A[a-f0-9]{32}\z') { throw 'Invalid stop signal' }
+        } catch [IO.FileNotFoundException] { return $false }
+        catch { throw '暂时无法核对取消请求，已中止启动。请检查本地状态文件后重试。' }
+    } else {
+        $request = Read-HotspotJson 'stop.json'
+    }
+    return ($request -and $request.Session -ceq $script:Session)
 }
 
 function Wait-HotspotIcsApproval($ExpectedLink) {
     $script:IcsChallenge = [Guid]::NewGuid().ToString('N')
     $limit = [DateTime]::UtcNow.AddSeconds(60)
     try {
-        Set-HostStatus 'IcsConsent' 'Windows 系统共享占用了热点端口。暂停会中断其他共享设备。可仅本次允许，结束后会尝试恢复。60 秒未选择将取消。'
+        $prompt = 'Windows 系统共享占用了热点端口。暂停会中断其他共享设备。可仅本次允许，结束后会尝试恢复。60 秒未选择将取消。'
+        Set-HostStatus 'IcsConsent' $prompt
+        $nextConsent = [DateTime]::UtcNow.AddSeconds(10)
         while ([DateTime]::UtcNow -lt $limit -and !(Test-HostStop)) {
+            if ([DateTime]::UtcNow -ge $nextConsent) {
+                Set-HostStatus 'IcsConsent' $prompt
+                $nextConsent = [DateTime]::UtcNow.AddSeconds(10)
+            }
             $reply = Read-HotspotJson 'allow-ics.json'
             if ($reply -and $reply.Session -ceq $script:Session -and $reply.Challenge -ceq $script:IcsChallenge) {
                 $current = Get-HotspotUplink $ExpectedLink.Name
-                if ($current.Index -ne $ExpectedLink.Index -or $current.Address -ne $ExpectedLink.Address) {
+                if ($current.Index -ne $ExpectedLink.Index -or $current.Address -ne $ExpectedLink.Address -or
+                    ($ExpectedLink.InterfaceGuid -and $current.InterfaceGuid -and $current.InterfaceGuid -ne $ExpectedLink.InterfaceGuid)) {
                     throw '宽带已变化。未暂停系统共享，请重新开启。'
                 }
                 if (Test-HostStop) { return $false }
@@ -60,7 +85,35 @@ function Wait-HotspotIcsApproval($ExpectedLink) {
     } finally { $script:IcsChallenge = $null }
 }
 
+# Verify both layers. A rule in the local store can be absent from effective
+# policy. These checks never rewrite another application's configuration.
+function Assert-RunningHotspotNetwork($Network) {
+    $interfaces = @(Get-NetIPInterface -InterfaceIndex @($Network.HotspotIndex,$Network.UpstreamIndex) -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)
+    foreach ($index in @($Network.HotspotIndex,$Network.UpstreamIndex)) {
+        $match = @($interfaces | Where-Object { $_.InterfaceIndex -eq $index })
+        $alias = if ($index -eq $Network.HotspotIndex) { $Network.HotspotAlias } else { $Network.UpstreamAlias }
+        if ($match.Count -ne 1 -or $match[0].InterfaceAlias -ne $alias -or
+            $match[0].ConnectionState -ne 'Connected' -or $match[0].Forwarding -ne 'Enabled') {
+            throw '无法确认热点和宽带的 IPv4 转发仍已开启，已停止共享。请检查其他共享软件或网络设置。'
+        }
+    }
+    try {
+        $rules = @(Get-HotspotRecoveryRules -Id $Network.Id -Services $Network.Services -Alias $Network.HotspotAlias -Program $Network.Program -NetLuid $Network.NetLuid)
+        if (!$rules.Count -or $rules.Count -ne $Network.Services.Count) { throw 'missing rule' }
+        $effective = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name "DSH-$($Network.Id)-*" -ErrorAction Stop)
+        foreach ($rule in $rules) {
+            $active = @($effective | Where-Object { $_.Name -ceq $rule.Name })
+            if ($active.Count -ne 1 -or $active[0].Enabled -ne 'True' -or $active[0].Direction -ne 'Inbound' -or
+                $active[0].Action -ne 'Allow') { throw 'inactive rule' }
+        }
+    } catch {
+        throw '本次热点的防火墙规则已变化或无法核对，已停止共享。请检查防火墙设置。'
+    }
+}
+
 function Invoke-SharingSession($Link, $Options) {
+    # A redial keeps the host mutex and Session but replaces the actual share.
+    $script:Cycle++
     $network = $null
     $publisher = $null
     $interrupted = $false
@@ -76,8 +129,9 @@ function Invoke-SharingSession($Link, $Options) {
     try {
         Assert-HotspotRadio
         $script:Step = 'DnsConfig'
-        [string[]]$servers = @(Get-HotspotResolvers $Link $Options.Dns)
-        $mtu = Get-HotspotMtu $Link.Mtu
+        # Reject invalid options before a broadcast. Final values come from
+        # a fresh PPP observation after authorization and network setup.
+        $null = @(Get-HotspotResolvers $Link $Options.Dns)
         $script:Step = 'Dhcp'
         [DshDhcp]::CheckLeaseFile($script:AppHome)
         $script:Step = 'Adapter'
@@ -88,6 +142,7 @@ function Invoke-SharingSession($Link, $Options) {
         Set-HostStatus 'Starting' '正在启动 Wi-Fi 热点…'
         $since = Get-Date
         $publisher = New-HotspotPublisher $Options
+        if (Test-HostStop) { return $false }
         $publisher.Start()
         $card = $null
         for ($i=0; $i -lt 30; $i++) {
@@ -104,7 +159,10 @@ function Invoke-SharingSession($Link, $Options) {
         if ($publisher.Status -ne 'Started') { throw '无线热点已中止，请检查 Wi-Fi 开关。' }
         $script:Step = 'Route'
         $verify = Get-HotspotUplink $Link.Name
-        if ($verify.Index -ne $Link.Index -or $verify.Address -ne $Link.Address) { throw '启动过程中宽带已变化，请重试。' }
+        if ($verify.Index -ne $Link.Index -or $verify.Address -ne $Link.Address -or
+            ($Link.InterfaceGuid -and $verify.InterfaceGuid -and $verify.InterfaceGuid -ne $Link.InterfaceGuid)) {
+            throw '启动过程中宽带已变化，请重试。'
+        }
         # The card may have gone away during settling or route verification.
         # Never configure another adapter that inherited its interface index.
         $script:Step = 'Adapter'
@@ -115,17 +173,32 @@ function Invoke-SharingSession($Link, $Options) {
             $currentCards[0].ifIndex -ne $card.ifIndex -or $publisher.Status -ne 'Started') {
             throw '无线网卡已变化或已断开，未配置网络。请重新开启热点。'
         }
+        if (Test-HostStop) { return $false }
         $script:Step = 'Network'
         Set-HostStatus 'Starting' '正在配置地址、共享网络和防火墙…'
         $network = New-HotspotNetworkState -HotspotIndex $card.ifIndex -UpstreamIndex $Link.Index
         $network.HotspotGuid = $card.InterfaceGuid
         $network.UpstreamAlias = $verify.Name
-        $approval = @{}
+        # Both observations must agree before a forwarding write. A missing
+        # ID still permits a link whose forwarding is already enabled.
+        $network.UpstreamGuid = if ($verify.InterfaceGuid) { [string]$Link.InterfaceGuid } else { '' }
+        $approval = @{ShouldStop={ Test-HostStop -Immediate }}
         if ($UiConsent) {
             $expectedUplink = $Link
             $approval.ConfirmIcsPause = { Wait-HotspotIcsApproval $expectedUplink }
         }
         Enable-HotspotNetwork -State $network -EnableDns:$Options.DnsRelay -EnableProxy:$Options.Proxy -AllowIcsPause:$Options.PauseIcs @approval | Out-Null
+        if (Test-HostStop) { return $false }
+        $script:Step = 'Route'
+        try { $latest = Get-HotspotUplink $Link.Name }
+        catch { return $true }
+        if ($latest.Index -ne $Link.Index -or $latest.Address -ne $Link.Address -or
+            ($network.UpstreamGuid -and $latest.InterfaceGuid -ne $network.UpstreamGuid)) { return $true }
+        $script:Step = 'DnsConfig'
+        [string[]]$servers = @(Get-HotspotResolvers $latest $Options.Dns)
+        $mtu = Get-HotspotMtu $latest.Mtu
+        $configuredDns = $servers -join ','
+        $changedSamples = 0
         if (Test-HostStop) { return $false }
         if ($Options.DnsRelay) {
             $script:Step = 'DnsRelay'
@@ -133,11 +206,13 @@ function Invoke-SharingSession($Link, $Options) {
             [DshDnsFwd]::Start($gateway, [string[]]$servers)
             $servers = @($gateway)
         }
+        if (Test-HostStop) { return $false }
         if ($Options.Proxy) {
             $script:Step = 'Proxy'
             $startedProxy = $true
             [DshProxy]::Start($gateway, 8080)
         }
+        if (Test-HostStop) { return $false }
         $script:Step = 'Dhcp'
         $startedDhcp = $true
         [DshDhcp]::Start($script:AppHome, [int]$card.ifIndex, $mtu, [string[]]$servers)
@@ -146,7 +221,7 @@ function Invoke-SharingSession($Link, $Options) {
         $nextCheck = [DateTime]::MinValue
         $nextNetworkCheck = [DateTime]::MinValue
         while (!(Test-HostStop)) {
-            $now = [DateTime]::UtcNow
+            $now = (Get-Date).ToUniversalTime()
             if ($publisher.Status -ne 'Started') { throw '无线网卡已停止热点，请检查 Wi-Fi 开关和驱动。' }
             if (![DshDhcp]::IsRunning) {
                 $script:Step = 'Dhcp'
@@ -164,7 +239,22 @@ function Invoke-SharingSession($Link, $Options) {
             if ($now -ge $nextCheck) {
                 try { $current = Get-HotspotUplink $Link.Name }
                 catch { $interrupted = $true; break }
-                if ($current.Index -ne $Link.Index -or $current.Address -ne $Link.Address) { $interrupted=$true; break }
+                if ($current.Index -ne $Link.Index -or $current.Address -ne $Link.Address -or
+                    ($Link.InterfaceGuid -and $current.InterfaceGuid -and $current.InterfaceGuid -ne $Link.InterfaceGuid)) {
+                    $interrupted=$true; break
+                }
+                # A transient resolver read or a brief interface update should
+                # not interrupt clients. Compare effective values, so a manual
+                # DNS setting stays authoritative even when PPP DNS changes.
+                try { $currentDns = @(Get-HotspotResolvers $current $Options.Dns) -join ',' }
+                catch { $currentDns = '' }
+                if ($currentDns -cne $configuredDns -or (Get-HotspotMtu $current.Mtu) -ne $mtu) {
+                    $changedSamples++
+                    if ($changedSamples -ge 2) {
+                        $script:Step = 'DnsConfig'
+                        throw '宽带 DNS 或 MTU 已变化或无法确认，已停止共享。请重新开启热点，让设备获取最新的网络设置。'
+                    }
+                } else { $changedSamples = 0 }
                 $nextCheck = $now.AddSeconds(4)
             }
             if ($now -ge $nextNetworkCheck) {
@@ -177,8 +267,10 @@ function Invoke-SharingSession($Link, $Options) {
                     ($network.NatInstance -and [string]$nat.InstanceID -cne $network.NatInstance)) {
                     throw '热点网关地址或 NAT 已变化，已停止共享。请检查是否有其他共享软件运行。'
                 }
+                Assert-RunningHotspotNetwork $network
                 $nextNetworkCheck = $now.AddSeconds(15)
             }
+            if (Test-HostStop) { return $false }
             if ($now -ge $nextStatus) {
                 $detail = '宽带已连接，手机和平板现在可以加入。'
                 if ($Options.Proxy) { $detail = '宽带已连接，已启用可选的 HTTP 代理。' }
@@ -191,9 +283,11 @@ function Invoke-SharingSession($Link, $Options) {
         # Capture the initiating failure before any cleanup can throw.
         $baseError = $_.Exception.GetBaseException()
         $primary = $baseError.Message
-        if ($script:Step -eq 'Dhcp') {
+        if ($script:Step -eq 'Network' -and $baseError -is [OperationCanceledException] -and (Test-HostStop)) {
+            $primary = $null
+        } elseif ($script:Step -eq 'Dhcp') {
             switch ($primary) {
-                'lease-invalid' { $primary = '热点地址记录损坏，已保留原文件。请联系维护者核对，避免重复分配地址。' }
+                'lease-invalid' { $primary = '热点地址记录损坏，已保留原文件。请联系电脑管理员核对，避免重复分配地址。' }
                 'lease-unavailable' { $primary = '暂时无法读取地址记录。请检查文件占用和权限，稍后重试。' }
                 'lease-empty-recent' { $primary = '地址记录为空，无法确认旧地址是否仍在使用。请在文件最后更新一小时后重试，勿清空记录。' }
             }
@@ -240,7 +334,13 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (!(New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw '请双击 XMUT-hotspot.exe，点击“开启热点”并允许管理员权限。'
 }
-if ($OwnerSid -and $OwnerSid -ne $script:AppSid) { throw '请用当前 Windows 账户授权，不能切换为其他账户。' }
+if ($OwnerSid -and $OwnerSid -ne $script:AppSid) {
+    # The launching account cannot read a different user's status file.
+    if ($UiConsent -or $RecoverOnly) { exit 5 }
+    throw '请用当前 Windows 账户授权，不能切换为其他账户。'
+}
+$createdUtc = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
+Assert-HotspotStartupWindow $RequestId $createdUtc
 $mutex = [Threading.Mutex]::new($false, $script:AppMutex)
 $held = $false
 $machineLock = $null
@@ -248,24 +348,54 @@ try {
     try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
     if (!$held) { return }
     $script:Session = [Guid]::NewGuid().ToString('N')
+    $script:Cycle = 0
     $script:Step = 'Preflight'
     $script:FailureCode = ''
     $script:Deadline = [DateTime]::MaxValue
     if ($HoldSeconds) { $script:Deadline = [DateTime]::UtcNow.AddSeconds($HoldSeconds) }
-    Set-HostStatus 'Starting' '正在检查热点配置…'
+    Assert-HotspotStartupWindow $RequestId $createdUtc
     if (!$RecoverOnly) {
+        Set-HostStatus 'Starting' '正在检查热点配置…'
+        Assert-HotspotStartupWindow $RequestId $createdUtc
         if (!(Test-Path -LiteralPath (Join-Path $script:AppHome 'config.json'))) { throw '请先打开 XMUT-hotspot.exe 设置热点。' }
-        $settings = Get-HotspotSettings
+        $settings = Get-HotspotSettings -RequireSaved
+        $script:activeConfigId = $settings.ConfigId
     }
     $script:Step = 'Recovery'
+    if ($RecoverOnly) {
+        Set-HostStatus 'Starting' '正在检查上次热点的共享记录，不会开启热点。'
+        Assert-HotspotStartupWindow $RequestId $createdUtc
+    }
     $machineLock = Enter-HotspotMachineLock
     Set-HostStatus 'Starting' '正在核对上次热点记录和 WinNAT 配置…'
-    Invoke-HotspotRecovery
-    # Maintenance can finish before the user dials PPPoE. Use the same lock,
-    # journal and verification as normal startup, without starting the radio.
+    # Use the same ownership checks and locks. Never enter the radio or PPPoE path.
     if ($RecoverOnly) {
+        $outcome = Invoke-HotspotRecovery -PassThru
+        $message = switch -Exact ($outcome) {
+            'NoRecord' { '没有找到上次热点的恢复记录。未更改网络，也未开启热点。' }
+            'Completed' { '已核对并清理上次热点的共享记录。热点保持关闭。' }
+            default { throw '未能确认恢复结果。请检查网络状态。' }
+        }
         $script:Step = 'Idle'
-        Set-HostStatus 'Stopped' '已完成上次热点的共享配置检查和清理。拨通宽带后即可开启热点。'
+        Set-HostStatus 'Stopped' $message
+        return
+    }
+    if (Test-HostStop) {
+        $script:Step = 'Idle'
+        Set-HostStatus 'Stopped' '已取消启动热点。'
+        return
+    }
+    try {
+        Invoke-HotspotRecovery -ShouldStop { Test-HostStop -Immediate }
+    } catch [OperationCanceledException] {
+        if (!(Test-HostStop)) { throw }
+        $script:Step = 'Idle'
+        Set-HostStatus 'Stopped' '已取消启动热点。上次未清理完的记录会保留到下次核对。'
+        return
+    }
+    if (Test-HostStop) {
+        $script:Step = 'Idle'
+        Set-HostStatus 'Stopped' '已取消启动热点。'
         return
     }
     $script:Step = 'Radio'
@@ -286,8 +416,12 @@ try {
         $link = $null
         $until = [DateTime]::UtcNow.AddMinutes(2)
         $script:Step = 'Reconnect'
-        Set-HostStatus 'Waiting' '宽带中断，已停止共享。请重新拨号，两分钟内恢复后会自动重开。'
+        $nextWaiting = [DateTime]::MinValue
         while (!(Test-HostStop) -and [DateTime]::UtcNow -lt $until) {
+            if ([DateTime]::UtcNow -ge $nextWaiting) {
+                Set-HostStatus 'Waiting' '宽带中断，已停止共享。请重新拨号，两分钟内恢复后会自动重开。'
+                $nextWaiting = [DateTime]::UtcNow.AddSeconds(10)
+            }
             Start-Sleep -Seconds 2
             try { $link = Get-HotspotUplink $expected } catch { continue }
             if ($link) { break }

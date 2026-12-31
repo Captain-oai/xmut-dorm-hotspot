@@ -138,11 +138,12 @@ function Get-HotspotRecoveryRules {
 }
 
 function Remove-HotspotRecoveryRules {
-    param([string]$Id, [string[]]$Services, [string]$Alias, [string]$Program, [string]$NetLuid)
+    param([string]$Id, [string[]]$Services, [string]$Alias, [string]$Program, [string]$NetLuid, [scriptblock]$ShouldStop)
     # Freshly validate the full set before the first removal. The InputObject
     # parameter set targets the retrieved local CIM object, without wildcard lookup.
     $rules = @(Get-HotspotRecoveryRules -Id $Id -Services $Services -Alias $Alias -Program $Program -NetLuid $NetLuid)
     foreach ($rule in $rules) {
+        if ($ShouldStop) { Assert-HotspotStartAllowed $ShouldStop }
         Remove-NetFirewallRule -InputObject $rule -Confirm:$false -ErrorAction Stop | Out-Null
     }
 }

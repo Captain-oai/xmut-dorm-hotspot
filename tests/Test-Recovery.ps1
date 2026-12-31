@@ -35,10 +35,17 @@ function Get-NetNat {
 function Get-NetNatStaticMapping { $db.Mappings }
 function Get-NetNatExternalAddress { $db.Addresses }
 function Get-Service { throw 'unexpected service query' }
-function Get-NetIPInterface { throw 'unexpected link query' }
-function Get-NetAdapter { throw 'unexpected adapter query' }
+function Get-NetIPInterface {
+    if (!$db.Links) { throw 'unexpected link query' }
+    $db.Links
+}
+function Get-NetAdapter {
+    if (!$db.Cards) { throw 'unexpected adapter query' }
+    $db.Cards
+}
 function Get-HotspotUplinkGuid { throw 'unexpected uplink query' }
 function Get-NetIPAddress {
+    if ($db.Gateway) { $db.Gateway }
     [pscustomobject]@{IPAddress='192.0.2.13';AddressState='Preferred'}
     [pscustomobject]@{IPAddress='198.51.100.8';AddressState='Preferred'}
     [pscustomobject]@{IPAddress='203.0.113.15';AddressState='Duplicate'}
@@ -61,7 +68,7 @@ function Get-HotspotRecoveryRules($Id,$Services,$Alias,$Program,$NetLuid) {
     }
     $db.Rules | Where-Object { $_.Name -ceq "DSH-$Id-DHCP" }
 }
-function Remove-HotspotRecoveryRules($Id,$Services,$Alias,$Program,$NetLuid) {
+function Remove-HotspotRecoveryRules($Id,$Services,$Alias,$Program,$NetLuid,$ShouldStop) {
     $db.CleanupLuid = $NetLuid
     if ($db.RuleFail) { throw 'mock rule failure' }
     if ($Services[0] -cne 'DHCP' -or $Alias -ne 'Test* adapter' -or !$Program) { throw 'invalid rule lookup' }
@@ -112,6 +119,45 @@ function Assert-Blocked([string]$Reason) {
     Assert-Case ($failed -and !$db.Removed -and $writes -eq $db.Writes) $Reason
 }
 
+# Automatic startup must honor cancellation even after a slow lookup of
+# the previous host's resources. A later standalone recovery can resume.
+foreach ($limit in 0,1,2) {
+    $state = New-InterruptedSession
+    $raw = $db.Value
+    $cancelled = $false
+    try { Invoke-HotspotRecovery -ShouldStop { $db.Removed -ge $limit } }
+    catch [OperationCanceledException] { $cancelled = $true }
+    Assert-Case ($cancelled -and $db.Removed -eq $limit -and $db.Value -ceq $raw) "cancel recovery at change $limit"
+    Assert-Case ((Invoke-HotspotRecovery -PassThru) -ceq 'Completed' -and $db.Removed -eq 2 -and !$db.Value) "resume after change $limit"
+}
+
+# The IPv4 link snapshot may omit a renamed adapter even while ActiveStore
+# still exposes its gateway. An unrelated remaining link is not a clean bill.
+foreach ($identity in 'Unknown','Original','NoCard','Foreign') {
+    $state = New-InterruptedSession -IntentOnly
+    $state.AddressAdded = $true
+    Save-HotspotRecoveryRecord $state 'AddressAdded'
+    $db.Links = @([pscustomobject]@{InterfaceIndex=9; InterfaceAlias='Test PPP'; Forwarding='Disabled'})
+    $db.Cards = @([pscustomobject]@{InterfaceIndex=9; Name='Test PPP'; InterfaceGuid=[guid]::NewGuid()})
+    $id = switch ($identity) {
+        'Original' { $state.HotspotGuid }
+        'Foreign' { [guid]::NewGuid() }
+    }
+    if ($identity -ne 'NoCard') {
+        $db.Cards += [pscustomobject]@{InterfaceIndex=23; Name='Renumbered'; InterfaceGuid=$id}
+    }
+    $db.Gateway = [pscustomobject]@{InterfaceIndex=23; IPAddress='192.168.137.1'}
+    if ($identity -ne 'Foreign') {
+        $raw = $db.Value
+        Assert-Case ((Get-HotspotRecoveryHint) -match '仍需检查') "preview incomplete link snapshot ($identity)"
+        Assert-Blocked "retain gateway without corresponding IPv4 link ($identity)"
+        Assert-Case ($db.Value -ceq $raw -and $db.Gateway.IPAddress -eq $state.Gateway) "preserve checkpoint and gateway ($identity)"
+        $db.Gateway = $null
+    }
+    Invoke-HotspotRecovery
+    Assert-Case (!$db.Value) "retire after gateway disappears or belongs to another interface ($identity)"
+}
+
 # Fixed Base32 vectors use the first ten hex digits in most-significant-bit
 # order, not Guid.ToByteArray()'s little-endian field representation.
 foreach ($pair in @(
@@ -135,16 +181,36 @@ Assert-Case ($db.Rules[0].Name -ceq "DSH-$($state.Id)-DHCP") 'firewall names ret
 Reset-Fixture
 Assert-Case (!(Get-HotspotRecoveryHint)) 'clean machine'
 Invoke-HotspotRecovery
+Assert-Case ((Invoke-HotspotRecovery -PassThru) -ceq 'NoRecord') 'no record is not cleanup'
 Assert-Case (!$db.Writes -and !$db.Removed) 'no writes on clean start'
 $db.Denied=$true
 Assert-Case ((Get-HotspotRecoveryHint) -match '权限') 'unprivileged hint'
+$evidence = @{}
+$null = Get-HotspotRecoveryHint -Evidence $evidence
+Assert-Case ($evidence.ReasonCode -ceq 'Permission' -and !$db.Writes) 'permission is not a sharing conflict'
 Assert-Blocked 'denied elevated reads do not change anything'
 $db.Denied=$false
 foreach ($name in 'HSABCDEFG2','DSHHotspot','AnotherSharingTool','DSHHotspot-00000000000000000000000000000000') {
     $db.Nats = @([pscustomobject]@{Name=$name;InternalIPInterfaceAddressPrefix='192.168.137.0/24'})
     Assert-Blocked "no record: $name"
+    $evidence = @{}
+    try { $null = Get-HotspotRecoveryHint -Evidence $evidence } catch { }
+    Assert-Case ($evidence.ReasonCode -ceq 'Conflict' -and !$db.Writes) "unowned NAT conflict: $name"
+}
+foreach ($reason in 'Recovery','Conflict','Unknown') {
+    $state = New-InterruptedSession
+    if ($reason -eq 'Conflict') { $db.Active = $true }
+    if ($reason -eq 'Unknown') { $db.Nats[0].InstanceID = 'changed' }
+    $evidence = @{}
+    $writes = $db.Writes
+    try { $null = Get-HotspotRecoveryHint -Evidence $evidence } catch { }
+    Assert-Case ($evidence.ReasonCode -ceq $reason -and $db.Writes -eq $writes -and !$db.Removed) "read-only evidence: $reason"
 }
 
+$state = New-InterruptedSession
+$outcome = Invoke-HotspotRecovery -PassThru
+Assert-Case ($outcome -is [string] -and $outcome -ceq 'Completed' -and !$db.Value -and $db.Removed -eq 2) 'recovery outcome after verified cleanup'
+Assert-Case ((Invoke-HotspotRecovery -PassThru) -ceq 'NoRecord' -and $db.Removed -eq 2) 'repeat does not claim another cleanup'
 $state = New-InterruptedSession -LegacyName
 $record = Get-HotspotRecoveryRecord
 Assert-Case ($record.Name -ceq "DSHHotspot-$($state.Id)" -and $record.Id -ceq $state.Id) 'accept the previous full-length journal name'
@@ -198,7 +264,8 @@ foreach ($invalid in @($null,'','0','+1','001','18446744073709551616',123,@('123
 
 $state = New-InterruptedSession
 $before = $db.Writes
-Assert-Case ((Get-HotspotRecoveryHint) -match '自动恢复' -and $db.Writes -eq $before -and !$db.Removed) 'read-only preview'
+$hint = Get-HotspotRecoveryHint
+Assert-Case ($hint -match '一键恢复' -and $hint -match '自动恢复' -and $db.Writes -eq $before -and !$db.Removed) 'read-only preview'
 $db.Rules += [pscustomobject]@{Name='other-software'}
 $db.Mappings = @([pscustomobject]@{NatName='other-software'})
 $db.Addresses = @([pscustomobject]@{NatName='Default'})
