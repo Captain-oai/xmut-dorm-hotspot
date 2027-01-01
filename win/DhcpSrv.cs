@@ -306,7 +306,7 @@ public static class DshDhcp
     internal sealed class Protocol
     {
         private const int First = 20, Last = 199, LeaseSeconds = 3600, OfferSeconds = 60;
-        private const int ConflictSeconds = 600;
+        private const int ConflictSeconds = 600, ClockRollbackGraceSeconds = 300;
         private readonly int _index, _mtu;
         internal int InterfaceIndex { get { return _index; } }
         private readonly byte[] _dns;
@@ -433,11 +433,13 @@ public static class DshDhcp
                 // "-" marks a temporarily unavailable address with no owner.
                 fields[0] = fields[0].ToUpperInvariant();
                 bool conflict = fields[0] == "-";
+                // Allow a small clock rollback on reload without shortening the recorded expiry.
+                int maxSeconds = (conflict ? ConflictSeconds : LeaseSeconds) + ClockRollbackGraceSeconds;
                 if (fields.Length != 3 || (conflictsOnly && !conflict) ||
                     !Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out host) ||
                     host < First || host > Last ||
                     !Int64.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out ticks) ||
-                    ticks <= 0 || ticks > now.AddSeconds(conflict ? ConflictSeconds : LeaseSeconds).Ticks ||
+                    ticks <= 0 || ticks > now.AddSeconds(maxSeconds).Ticks ||
                     (!conflict && (fields[0].Length != 64 || !Array.TrueForAll(fields[0].ToCharArray(), Uri.IsHexDigit))))
                     throw new InvalidOperationException("lease-invalid");
                 // A failed DECLINE leaves the old owner on disk. Even when

@@ -172,12 +172,13 @@ function Assert-HotspotStartAllowed([scriptblock]$ShouldStop) {
 # Request a normal SCM stop only after consent and fresh ownership checks.
 # SharedAccess can be started again by Windows before a synchronous Stop-Service
 # observes Stopped. What the hotspot actually needs is a stable free UDP port.
-function Wait-HotspotIcsRelease($State, [int[]]$Ports, [scriptblock]$ShouldStop) {
+function Wait-HotspotIcsRelease($State, [int[]]$Ports, [scriptblock]$ShouldStop, [scriptblock]$OnProgress) {
     $free = 0
     $busySamples = 0
     $deadline = [DateTime]::UtcNow.AddSeconds(9)
     for ($i = 0; $i -lt 30 -and [DateTime]::UtcNow -lt $deadline; $i++) {
         Assert-HotspotStartAllowed $ShouldStop
+        if ($OnProgress) { $null = & $OnProgress }
         Start-Sleep -Milliseconds 300
         $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='SharedAccess'" -ErrorAction Stop
         if (!$svc) { throw '无法读取系统共享服务状态，已停止启动。' }
@@ -207,7 +208,8 @@ function Wait-HotspotIcsRelease($State, [int[]]$Ports, [scriptblock]$ShouldStop)
     throw '系统共享仍占用热点端口或正在切换状态。请关闭 Windows 移动热点，稍后重试。'
 }
 
-function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$ExpectedOwner, [string]$UpstreamAlias, [scriptblock]$ShouldStop) {
+function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$ExpectedOwner, [string]$UpstreamAlias,
+                            [scriptblock]$ShouldStop, [scriptblock]$OnProgress) {
     $State.FailedOperation = 'SharedAccess'
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
         Assert-HotspotStartAllowed $ShouldStop
@@ -250,7 +252,7 @@ function Suspend-HotspotIcs($State, [int[]]$Ports, [bool]$CheckProxy, [uint32]$E
                 default { throw "Windows 未能暂停系统共享（SharedAccess $rc）。请检查移动热点和其他共享程序。" }
             }
         }
-        $again = Wait-HotspotIcsRelease $State $Ports $ShouldStop
+        $again = Wait-HotspotIcsRelease $State $Ports $ShouldStop $OnProgress
         if (!$again) { break }
         if ($attempt -or !$State.IcsPaused) {
             throw 'Windows 系统共享反复占用热点端口。请关闭系统移动热点，检查是否有其他共享程序正在自动启动。'
@@ -401,7 +403,7 @@ function Add-HotspotRule {
 function Enable-HotspotNetwork {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [switch]$EnableDns, [switch]$EnableProxy,
-          [switch]$AllowIcsPause, [scriptblock]$ConfirmIcsPause, [scriptblock]$ShouldStop)
+          [switch]$AllowIcsPause, [scriptblock]$ConfirmIcsPause, [scriptblock]$ShouldStop, [scriptblock]$OnProgress)
     if ($State.Started) { throw '此网络会话已经使用。' }
     $State.Started = $true
     $State.Restored = $false
@@ -457,10 +459,11 @@ function Enable-HotspotNetwork {
             if ($decision -isnot [bool] -or !$decision) { throw '未同意临时暂停系统共享，已取消启动热点。' }
         }
         Assert-HotspotStartAllowed $ShouldStop
+        if ($OnProgress) { $null = & $OnProgress }
         $legacy = @(Get-HotspotLegacyRules)
         Assert-HotspotStartAllowed $ShouldStop
         if ($icsOwner) {
-            Suspend-HotspotIcs $State $ports $EnableProxy.IsPresent $icsOwner $upstreamAlias $ShouldStop
+            Suspend-HotspotIcs $State $ports $EnableProxy.IsPresent $icsOwner $upstreamAlias $ShouldStop $OnProgress
         }
         if (-not (Test-HotspotAdapter $State -RequireUp)) { throw '热点网卡已变化，请重新启动热点。' }
         # One-way migration. Never re-open the old machine-wide exceptions.
@@ -511,6 +514,7 @@ function Enable-HotspotNetwork {
         }
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             Assert-HotspotStartAllowed $ShouldStop
+            if ($OnProgress) { $null = & $OnProgress }
             $gateway = Get-HotspotAddresses $State | Where-Object {
                 $_.IPAddress -eq $State.Gateway -and $_.PrefixLength -eq 24 -and $_.AddressState -eq 'Preferred'
             }
@@ -550,6 +554,7 @@ function Enable-HotspotNetwork {
         # The provider can return before the network becomes active.
         for ($n=0; !$nat.Active -and $n -lt 12; $n++) {
             Assert-HotspotStartAllowed $ShouldStop
+            if ($OnProgress) { $null = & $OnProgress }
             Start-Sleep -Milliseconds 250
             $nat = Get-NetNat -Name $State.NatName -ErrorAction Stop
             if (!$nat -or $nat.Name -cne $State.NatName -or $nat.InternalIPInterfaceAddressPrefix -ne $State.Subnet -or
@@ -559,6 +564,7 @@ function Enable-HotspotNetwork {
         }
         if (-not $nat.Active) { throw 'WinNAT 未及时激活，请检查系统共享组件后重试。' }
         foreach ($index in @($State.HotspotIndex, $State.UpstreamIndex)) {
+            if ($OnProgress) { $null = & $OnProgress }
             $link = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop
             if ($index -eq $State.HotspotIndex) {
                 if ($link.InterfaceAlias -ne $State.HotspotAlias -or !(Test-HotspotAdapter $State -RequireUp)) {
@@ -582,6 +588,7 @@ function Enable-HotspotNetwork {
             } elseif ($link.Forwarding -ne 'Enabled') { throw "无法确认网卡 $index 的 IPv4 转发状态。" }
         }
         Assert-HotspotStartAllowed $ShouldStop
+        if ($OnProgress) { $null = & $OnProgress }
         Save-HotspotRecoveryRecord $State 'Rules'
         Add-HotspotRule $State 'DHCP' 'UDP' 67 $ShouldStop
         if ($EnableDns) { Add-HotspotRule $State 'DNS' 'UDP' 53 $ShouldStop }

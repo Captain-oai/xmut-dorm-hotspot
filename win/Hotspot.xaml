@@ -65,20 +65,24 @@
      </DockPanel>
      <TextBlock TextWrapping="Wrap" Text="密码仅保存在本机。12 至 63 个半角字符，不含空格。" FontSize="12" Foreground="#64798A" Margin="0,7,0,0"/>
      <Separator Margin="0,15,0,11" Background="#E1E9F0"/>
-     <Expander Header="高级设置" Name="Advanced">
-      <StackPanel Margin="0,10,0,0">
-       <TextBlock Text="宽带连接名称（留空自动识别）" FontSize="13"/>
-       <TextBox Name="Uplink" MaxLength="256" Margin="0,5,0,9"/>
-       <TextBlock Text="IPv4 DNS（留空使用宽带提供的地址）" FontSize="13"/>
-       <TextBox Name="Dns" Margin="0,5,0,4" MaxLength="15"/>
-       <CheckBox Name="Reconnect" Content="宽带断开后，等待两分钟恢复共享"/>
-       <CheckBox Name="PauseIcs" Content="始终允许临时暂停系统共享"/>
-       <TextBlock Text="可能中断其他设备的共享。留空时遇到冲突会先询问。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
-       <CheckBox Name="DnsRelay" Content="使用本机 DNS 转发（可选）"/>
-       <CheckBox Name="Proxy" Content="启用 HTTP 代理（可选）"/>
-       <TextBlock Text="日常上网无需开启。启用后需在手机上手动设置 192.168.137.1:8080，步骤见“连接指南”。仅对使用系统代理的请求生效，不解密 HTTPS。同一热点的设备均可使用。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
-      </StackPanel>
-     </Expander>
+     <Grid>
+      <Expander Header="高级设置" Name="Advanced">
+       <StackPanel Margin="0,10,0,0">
+        <TextBlock Text="宽带连接名称（留空自动识别）" FontSize="13"/>
+        <TextBox Name="Uplink" MaxLength="256" Margin="0,5,0,9"/>
+        <TextBlock Text="IPv4 DNS（留空使用宽带提供的地址）" FontSize="13"/>
+        <TextBox Name="Dns" Margin="0,5,0,4" MaxLength="15"/>
+        <CheckBox Name="Reconnect" Content="宽带断开后，等待两分钟恢复共享"/>
+        <CheckBox Name="PauseIcs" Content="始终允许临时暂停系统共享"/>
+        <TextBlock Text="可能中断其他设备的共享。留空时遇到冲突会先询问。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
+        <CheckBox Name="DnsRelay" Content="使用本机 DNS 转发（可选）"/>
+        <CheckBox Name="Proxy" Content="启用 HTTP 代理（可选）"/>
+        <TextBlock Text="日常上网无需开启。启用后需在手机上手动设置 192.168.137.1:8080，步骤见“连接指南”。仅对使用系统代理的请求生效，不解密 HTTPS。同一热点的设备均可使用。" TextWrapping="Wrap" Margin="18,2,0,1" FontSize="12" Foreground="#64798A"/>
+       </StackPanel>
+      </Expander>
+      <Button Name="Shortcut" Content="创建桌面快捷方式" HorizontalAlignment="Right" VerticalAlignment="Top"
+              FontSize="12" MinHeight="26" Padding="9,2" ToolTip="创建指向 XMUT-hotspot.exe 的快捷方式，请保留原文件位置。"/>
+     </Grid>
     </StackPanel>
    </Border>
    <Button Name="AllowOnce" Content="仅本次允许暂停系统共享（推荐）" Visibility="Collapsed" Margin="0,14,0,0" Height="42" Background="#076D60" Foreground="White" FontWeight="SemiBold"/>

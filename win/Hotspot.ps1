@@ -16,7 +16,7 @@ try {
     $window = [Windows.Markup.XamlReader]::Parse($xaml)
     $window.MaxHeight = [Math]::Max(380, [Windows.SystemParameters]::WorkArea.Height - 36)
     $ui = @{}
-    foreach ($name in 'Badge','Status','Hint','Ssid','Secret','Plain','Generate','Reveal','Advanced','Uplink','Dns','Reconnect','PauseIcs','DnsRelay','Proxy','Toggle','JoinQr','Help','Check','AllowOnce','WifiSettings','Recover','UsageNote',
+    foreach ($name in 'Badge','Status','Hint','Ssid','Secret','Plain','Generate','Reveal','Advanced','Shortcut','Uplink','Dns','Reconnect','PauseIcs','DnsRelay','Proxy','Toggle','JoinQr','Help','Check','AllowOnce','WifiSettings','Recover','UsageNote',
         'Diagnosis','Summary','Finding','Detail','CheckTime','History','Action','Retry','Dismiss','PreviewReport','CopyReport','ReportBox','ReportText') {
         $ui[$name] = $window.FindName($name)
         if (!$ui[$name]) { throw "缺少界面组件 $name" }
@@ -297,6 +297,45 @@ try {
         } catch { $ui.CopyReport.Content = '剪贴板忙，请重试' }
     })
     $ui.WifiSettings.Add_Click({ Open-PanelSettings Wifi })
+    function Get-PanelLauncher([string]$BinDir) {
+        $root = [IO.Directory]::GetParent($BinDir)
+        $file = Get-Item -LiteralPath (Join-Path $root.FullName 'XMUT-hotspot.exe') -Force -ErrorAction SilentlyContinue
+        # Only the student ZIP places the launcher outside PPPoE-Hotspot.
+        if (!$file -and $root.Name -eq 'PPPoE-Hotspot' -and $root.Parent) {
+            $file = Get-Item -LiteralPath (Join-Path $root.Parent.FullName 'XMUT-hotspot.exe') -Force -ErrorAction SilentlyContinue
+        }
+        if ($file -is [IO.FileInfo] -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $file.FullName }
+    }
+    function Get-PanelDesktop { return [Environment]::GetFolderPath('Desktop') }
+    function New-PanelShortcut {
+        $exePath = Get-PanelLauncher $script:BinDir
+        if (!$exePath) { return '找不到有效的 XMUT-hotspot.exe。请完整解压下载包，保留原目录结构。' }
+        $desktop = Get-PanelDesktop
+        if (![IO.Directory]::Exists($desktop)) { return '无法访问当前用户的桌面。' }
+        $path = Join-Path $desktop '宽带热点.lnk'
+        if (Test-Path -LiteralPath $path) { return '桌面已有“宽带热点.lnk”，未覆盖。' }
+        # Save separately so even a file created during Save cannot be overwritten.
+        $temp = Join-Path $desktop ([Guid]::NewGuid().ToString('N') + '.lnk')
+        $shell = $shortcut = $null
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut($temp)
+            $shortcut.TargetPath = $exePath
+            $shortcut.WorkingDirectory = [IO.Path]::GetDirectoryName($exePath)
+            $shortcut.IconLocation = "$exePath,0"
+            $shortcut.Save()
+            [IO.File]::Move($temp, $path)
+            return '已在桌面创建“宽带热点”快捷方式。'
+        } finally {
+            if ($shortcut) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
+            if ($shell) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+            if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+        }
+    }
+    $ui.Shortcut.Add_Click({
+        try { $ui.Hint.Text = New-PanelShortcut }
+        catch { $ui.Hint.Text = '无法创建桌面快捷方式，请检查桌面写入权限。' }
+    })
     foreach ($name in 'Ssid','Uplink','Dns') { $ui[$name].Add_TextChanged({ Invalidate-Editor }) }
     $ui.Secret.Add_PasswordChanged({ Invalidate-Editor })
     foreach ($name in 'Reconnect','PauseIcs','DnsRelay','Proxy') {
@@ -510,7 +549,9 @@ try {
         Show-Phase $state.Phase $state.Message
     }
     $ui.Plain.Add_TextChanged({
-        if ($ui.Reveal.IsChecked -and !$ui.Plain.IsReadOnly) { $ui.Secret.Password = $ui.Plain.Text }
+        if ($ui.Reveal.IsChecked -and !$ui.Plain.IsReadOnly -and $ui.Secret.Password -cne $ui.Plain.Text) {
+            $ui.Secret.Password = $ui.Plain.Text
+        }
     })
     $ui.Reveal.Add_Checked({
         $ui.Plain.Text = $ui.Secret.Password
@@ -863,7 +904,7 @@ try {
             Invoke-TestButton $ui.Check
             if ($script:result.ReasonCode -ne 'InvalidSettings' -or $script:workers) { throw 'R9 invalid password passed diagnostic check' }
         }
-        $ui.Secret.Password = $script:fixture.Password
+        $ui.Secret.Password = 'Example12345'
         $ui.Ssid.Text = '中' * 11
         Invoke-TestButton $ui.Check
         if ($script:result.ReasonCode -ne 'InvalidSettings' -or $script:workers) { throw 'R9 invalid SSID passed diagnostic check' }
@@ -874,11 +915,55 @@ try {
         $script:probe.Clock.Elapsed=[TimeSpan]::FromSeconds(13)
         Complete-PanelCheck
         if ($script:result.ReasonCode -ne 'Timeout' -or !$ui.Toggle.IsEnabled) { throw 'Deadline failed' }
+        $ui.Reveal.IsChecked = $true
+        if ($script:result.ReasonCode -ne 'Timeout') { throw 'Password visibility invalidated timeout result' }
+        $ui.Plain.Text = 'example12345'
+        if ($ui.Secret.Password -cne $ui.Plain.Text -or $script:result.ReasonCode -ne 'Stale') { throw 'Password edit ignored' }
+        $ui.Reveal.IsChecked = $false
+        $ui.Secret.Password = $script:fixture.Password
         Invoke-TestButton $ui.Retry
         $script:probe.Process.HasExited=$true
         Complete-PanelCheck
         if ($script:result.ActionId -ne 'Start') { throw 'Missing explicit startup' }
         $oldId = $script:requestId
+        foreach ($show in $true,$false) {
+            $ui.Reveal.IsChecked = $show
+            if ($script:result.ReasonCode -ne 'Ready' -or $script:requestId -ne $oldId) { throw 'Password visibility invalidated diagnosis' }
+        }
+        # Exercise the actual shortcut button and COM writer only in a private temp directory.
+        function Get-PanelDesktop { return $script:AppHome }
+        $savedBinDir = $script:BinDir
+        $testExe = Join-Path $script:AppHome 'XMUT-hotspot.exe'
+        $testLink = Join-Path $script:AppHome '宽带热点.lnk'
+        $testShell = $testShortcut = $null
+        [void][IO.Directory]::CreateDirectory($script:AppHome)
+        try {
+            $script:BinDir = Join-Path $script:AppHome 'PPPoE-Hotspot\win'
+            Invoke-TestButton $ui.Shortcut
+            if ($ui.Hint.Text -notlike '找不到*XMUT-hotspot.exe*' -or (Test-Path -LiteralPath $testLink)) { throw 'Missing launcher accepted' }
+            [void][IO.Directory]::CreateDirectory($testExe)
+            try { if (Get-PanelLauncher $script:BinDir) { throw 'Launcher directory accepted' } }
+            finally { [IO.Directory]::Delete($testExe, $false) }
+            [IO.File]::WriteAllText($testExe,'fixture')
+            if ((Get-PanelLauncher (Join-Path $script:AppHome 'win')) -cne $testExe) { throw 'Repository launcher not found' }
+            Invoke-TestButton $ui.Shortcut
+            if ($ui.Hint.Text -notlike '已在桌面*' -or ![IO.File]::Exists($testLink)) { throw 'Student shortcut not created' }
+            $testShell = New-Object -ComObject WScript.Shell
+            $testShortcut = $testShell.CreateShortcut($testLink)
+            if ($testShortcut.TargetPath -ne $testExe -or $testShortcut.WorkingDirectory -ne $script:AppHome -or
+                $testShortcut.IconLocation.Replace(', ', ',') -ne "$testExe,0" -or $testShortcut.Arguments) { throw 'Incorrect shortcut properties' }
+            $hash = (Get-FileHash -LiteralPath $testLink).Hash
+            Invoke-TestButton $ui.Shortcut
+            if ($ui.Hint.Text -notlike '*未覆盖*' -or (Get-FileHash -LiteralPath $testLink).Hash -ne $hash) { throw 'Existing shortcut overwritten' }
+            if ($script:requestId -ne $oldId -or $script:result.ReasonCode -ne 'Ready' -or $script:starts -or $script:saves) { throw 'Shortcut changed panel state' }
+        } finally {
+            $script:BinDir = $savedBinDir
+            if ($testShortcut) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($testShortcut) }
+            if ($testShell) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($testShell) }
+            [IO.File]::Delete($testLink)
+            [IO.File]::Delete($testExe)
+            [IO.Directory]::Delete($script:AppHome, $false)
+        }
         $ui.Proxy.IsChecked=$true
         $ui.Proxy.IsChecked=$false
         Invoke-PanelAction $oldId
@@ -1051,6 +1136,7 @@ try {
             $window.Content.Arrange([Windows.Rect]::new(0,0,$width,420))
             $window.Content.UpdateLayout()
             if ($window.Content.ScrollableHeight -le 0 -or $ui.Action.ActualWidth -le 0 -or
+                !$ui.Shortcut.IsTabStop -or $ui.Shortcut.ActualWidth -lt 110 -or $ui.UsageNote.ActualWidth -lt 80 -or
                 !$ui.Recover.IsTabStop -or $ui.Recover.ActualWidth -lt 65 -or !$ui.Retry.Focusable -or !$ui.Action.IsTabStop) { throw 'Layout, scrolling or keyboard navigation failed' }
         }
         if ($PreviewPath) {
@@ -1069,7 +1155,7 @@ try {
             try { $encoder.Save($stream) } finally { $stream.Dispose() }
         }
         $window.Close()
-        Write-Output 'PASS: WPF layout, QR/session binding, lost credentials, corrupt status, validation, heartbeat, UAC, request correlation, stale/duplicate actions, recovery consent, timeout, progress, settings return and preview/copy equality (in-memory doubles)'
+        Write-Output 'PASS: WPF layout (414/464), password visibility, desktop shortcut (temp directory), QR/session binding, lost credentials, corrupt status, validation, heartbeat, UAC, request correlation, stale/duplicate actions, recovery consent, timeout, progress, settings return and preview/copy equality'
         return
     }
     try { Set-Editor (Get-HotspotSettings) }

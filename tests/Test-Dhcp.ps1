@@ -105,6 +105,22 @@ public static class OfflineDhcpTests
         throw new Exception("Unsafe lease snapshot accepted");
     }
 
+    static void CheckClockRollback(string dir, int host, int seconds)
+    {
+        var original = state;
+        DateTime issued = now;
+        now = issued.AddSeconds(-300);
+        state = new DshDhcp.Protocol(dir, Index, 0, Dns, now);
+        now = now.AddTicks(-1);
+        RejectSnapshot(dir, "lease-invalid");
+        now = issued.AddSeconds(seconds).AddTicks(-1);
+        Check(Receive(Request(1,90,Ip(host)))[19] != host, "rollback must not shorten expiry");
+        now = now.AddTicks(1);
+        Check(Receive(Request(1,91,Ip(host)))[19] == host, "rollback preserves original expiry");
+        now = issued;
+        state = original;
+    }
+
     static bool NoTempFiles(string dir)
     {
         // Windows filter drivers may briefly list a delete-pending entry.
@@ -203,6 +219,7 @@ public static class OfflineDhcpTests
         Check(Receive(Request(3,2,Ip(23),Gateway))[19] == 0, "occupied address cannot be confirmed");
         string[] lines = File.ReadAllLines(path);
         Check(lines.Length == 2 && !lines[1].Contains("02-00-00-00-00-01"), "only hashed confirmed leases persisted");
+        CheckClockRollback(dir, 23, 3600);
 
         // A truncated file and a legitimate legacy release have the same
         // contents. Retain it until any possible lease could have expired.
@@ -283,6 +300,7 @@ public static class OfflineDhcpTests
         Receive(decline, index:Index+1);
         Check(Receive(Request(3,9,Ip(20)))[19] == 20, "invalid reports leave lease intact");
         Check(Receive(decline) == null, "confirmed DECLINE silent");
+        CheckClockRollback(dir, 20, 600);
         now = now.AddSeconds(20);
         Check(Receive(Request(1,9,Ip(20)))[19] == 21, "client gets another address after conflict");
         Check(Receive(Request(1,10,Ip(20)))[19] == 22, "other clients cannot take the conflicting address");

@@ -14,6 +14,10 @@ function Set-HostStatus([string]$Phase, [string]$Message) {
     $previous = $script:LastStatus
     $script:Phase = $Phase
     $script:LastStatus = "$Phase/$script:Step"
+    if ($Phase -eq 'Starting') {
+        $script:StartingMessage = $Message
+        $script:NextStarting = (Get-Date).ToUniversalTime().AddSeconds(10)
+    }
     Write-HotspotJson 'state.json' ([ordered]@{
         Session=$script:Session; Cycle=$script:Cycle; Phase=$Phase; Message=$Message; Time=[DateTime]::UtcNow.ToString('o')
         Step=$script:Step; Code=$script:FailureCode; Challenge=$script:IcsChallenge; RecoverOnly=[bool]$script:RecoverOnly
@@ -139,6 +143,11 @@ function Invoke-SharingSession($Link, $Options) {
         if ($active.Count -gt 1) { throw '多块无线虚拟网卡正在使用，无法确认热点归属。请检查其他热点或投屏。' }
         if ($active.Count) { throw '已有 Wi-Fi Direct 网卡在运行。请先关闭旧版热点、系统移动热点或无线投屏。' }
         $script:Step = 'WiFiDirect'
+        $onProgress = {
+            if ($script:Phase -eq 'Starting' -and (Get-Date).ToUniversalTime() -ge $script:NextStarting) {
+                Set-HostStatus 'Starting' $script:StartingMessage
+            }
+        }
         Set-HostStatus 'Starting' '正在启动 Wi-Fi 热点…'
         $since = Get-Date
         $publisher = New-HotspotPublisher $Options
@@ -147,6 +156,7 @@ function Invoke-SharingSession($Link, $Options) {
         $card = $null
         for ($i=0; $i -lt 30; $i++) {
             if (Test-HostStop) { return $false }
+            & $onProgress
             Start-Sleep -Milliseconds 500
             if ($publisher.Status -in @('Aborted','Stopped')) { break }
             $found = @(Get-ActiveWfd)
@@ -182,7 +192,7 @@ function Invoke-SharingSession($Link, $Options) {
         # Both observations must agree before a forwarding write. A missing
         # ID still permits a link whose forwarding is already enabled.
         $network.UpstreamGuid = if ($verify.InterfaceGuid) { [string]$Link.InterfaceGuid } else { '' }
-        $approval = @{ShouldStop={ Test-HostStop -Immediate }}
+        $approval = @{ShouldStop={ Test-HostStop -Immediate }; OnProgress=$onProgress}
         if ($UiConsent) {
             $expectedUplink = $Link
             $approval.ConfirmIcsPause = { Wait-HotspotIcsApproval $expectedUplink }

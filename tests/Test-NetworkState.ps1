@@ -313,7 +313,7 @@ $localNames = @($ast.FindAll({param($n) $n -is [Management.Automation.Language.F
 foreach ($cmd in $ast.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]}, $true)) {
     $name = $cmd.GetCommandName()
     if ($name -in $localNames -or $name -in @('Write-Warning','Out-Null','Where-Object','Test-HotspotWfdAdapter','Test-HotspotRuleBinding','Save-HotspotRecoveryRecord','Clear-HotspotRecoveryRecord')) { continue }
-    if ($cmd.Extent.Text -cin '& $ConfirmIcsPause','& $ShouldStop') { continue } # Only test-owned callbacks below.
+    if ($cmd.Extent.Text -cin '& $ConfirmIcsPause','& $ShouldStop','& $OnProgress') { continue } # Only test-owned callbacks below.
     $resolved = Get-Command -Name $name -ErrorAction Stop
     Assert-Test ($resolved.CommandType -eq 'Function' -and $resolved.ScriptBlock.File -eq $PSCommandPath) "missing offline double: $name"
 }
@@ -437,6 +437,23 @@ Assert-Failure { Enable-HotspotNetwork $state } '上联网卡已断开'
 Assert-Test ($state.Restored -and !$fake.Nat -and !$fake.Rules.Count) 'lost upstream caught before mutation'
 
 $occupied = [pscustomobject]@{LocalPort=67; LocalAddress='0.0.0.0'; OwningProcess=50}
+$state = New-TestSession
+$fake.Busy = @($occupied)
+$fake.IcsMode = 'Pending'
+$fake.Delayed = 3
+$fake.Polls = $fake.DadReads = 0
+$fake.OnReadAddress = {
+    if ($fake.Stage -eq 'AddressAdded') {
+        $fake.Addresses[0].AddressState = if (++$fake.DadReads -lt 3) { 'Tentative' } else { 'Preferred' }
+    }
+}
+$fake.Progress = @()
+$output = Enable-HotspotNetwork $state -AllowIcsPause -OnProgress { $fake.Progress += $fake.Stage; 'ignored' }
+foreach ($stage in 'IcsPaused','AddressAdded','NatCreated') {
+    Assert-Test (@($fake.Progress -eq $stage).Count -ge 3) "report progress while waiting at $stage"
+}
+Assert-Test ($null -eq $output -and $fake.IcsStops -eq 1 -and $fake.Nat.Active) 'ignore progress output during startup'
+Restore-HotspotNetwork $state
 $state = New-TestSession
 $fake.Busy = @($occupied)
 Assert-Failure { Enable-HotspotNetwork $state } '系统共享占用热点端口'

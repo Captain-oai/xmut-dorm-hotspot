@@ -95,6 +95,11 @@ function Test-HostStop([switch]$Immediate) {
 }
 function Set-HostStatus($Phase, $Message) {
     $script:phase = $Phase
+    if ($Phase -eq 'Starting') {
+        $script:StartingMessage = $Message
+        $script:NextStarting = $script:tick.AddSeconds(10)
+        $script:starts += $script:Step
+    }
     if ($Phase -eq 'Running') { $script:ready = $true }
 }
 function Assert-HotspotRadio {}
@@ -103,6 +108,7 @@ function Get-HotspotWlanFailureCode([datetime]$Since, [string]$Ssid) {
     return ''
 }
 function Get-ActiveWfd {
+    if ($script:ap.Mode -eq 'SlowStart' -and $script:ap.Status -eq 'Started' -and ++$script:poll -lt 4) { return }
     if ($script:ap.Status -eq 'Started') { [pscustomobject]@{ifIndex=73; InterfaceGuid=$script:guid} }
 }
 function Test-HotspotAdapter($State,[switch]$RequireUp) { return ($RequireUp -and $script:ap.Mode -ne 'Unplugged') }
@@ -151,8 +157,9 @@ function New-HotspotNetworkState($HotspotIndex,$UpstreamIndex) {
         Services=@('DHCP')
     }
 }
-function Enable-HotspotNetwork($State,[switch]$EnableDns,[switch]$EnableProxy,[switch]$AllowIcsPause,[scriptblock]$ConfirmIcsPause,[scriptblock]$ShouldStop) {
+function Enable-HotspotNetwork($State,[switch]$EnableDns,[switch]$EnableProxy,[switch]$AllowIcsPause,[scriptblock]$ConfirmIcsPause,[scriptblock]$ShouldStop,[scriptblock]$OnProgress) {
     if (!$ShouldStop -or (& $ShouldStop) -or !$script:immediateChecks) { throw 'Missing or unexpected cancellation' }
+    if ($script:ap.Mode -eq 'SlowStart') { 1..4 | ForEach-Object { & $OnProgress } }
     if ($EnableDns) { $State.Services+='DNS' }
     if ($EnableProxy) { $State.Services+='Proxy' }
     if ($script:ap.Mode -in 'CancelDuringNetwork','CancelCleanupError') {
@@ -214,7 +221,7 @@ foreach ($fnName in 'Invoke-SharingSession','Assert-RunningHotspotNetwork') {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
 $script:line=[pscustomobject]@{Name='Test'; InterfaceGuid=''; Index=54; Address='192.0.2.9'; Mtu=1492; Dns=@('192.0.2.53','198.51.100.53')}
-$modes = 'Normal','Drop','NatReplaced','DnsFailed','StartFailed','Aborted','StopThrewAfterSuccess','StopDelayed','StopFailed','BothFailed'
+$modes = 'Normal','SlowStart','Drop','NatReplaced','DnsFailed','StartFailed','Aborted','StopThrewAfterSuccess','StopDelayed','StopFailed','BothFailed'
 $modes += 'Unplugged','Optional','Locked','EmptyRecent','Corrupt','DhcpFailed','WriteFailed','DnsExited','ProxyExited'
 $modes += 'PppReplaced','VerifyMissing','OriginalMissing','DropAtSetup','ChangedAtSetup','NoSetupDns'
 $modes += 'CancelDuringNetwork','CancelCleanupError','CancelAfterDns','LateValues','RelayValues','ManualValues'
@@ -235,6 +242,8 @@ foreach ($mode in $modes) {
     $script:restored = $false
     $script:drop = $mode -in 'Drop','DropAtSetup','ChangedAtSetup'
     $script:tick = [datetime]::UtcNow
+    $script:poll = 0
+    $script:starts = @()
     $script:cancelled = $false
     $script:immediateChecks = 0
     $script:ruleNames = @()
@@ -257,7 +266,7 @@ foreach ($mode in $modes) {
     if ($script:Cycle -ne $previousCycle + 1) { throw 'New share must invalidate old diagnosis even inside the same host' }
     $beforeNetwork = $mode -in @('StartFailed','Aborted','EmptyRecent')
     $stopFailed = $mode -in @('StopFailed','BothFailed')
-    $expectedReady = $mode -in @('Normal','Optional','StopThrewAfterSuccess','StopDelayed','StopFailed','VerifyMissing','OriginalMissing')
+    $expectedReady = $mode -in @('Normal','SlowStart','Optional','StopThrewAfterSuccess','StopDelayed','StopFailed','VerifyMissing','OriginalMissing')
     $expectedReady = $expectedReady -or $mode -in 'LateValues','RelayValues','ManualValues','DnsDrift','MtuDrift','NoRuntimeDns','TransientDns','ManualDrift','RuleLostLater'
     if ($script:ap.StartCalls -ne [int]($mode -ne 'EmptyRecent') -or [DshDhcp]::IsRunning -or [DshDnsFwd]::IsRunning -or [DshProxy]::IsRunning -or
         $script:restored -eq ($beforeNetwork -or $mode -eq 'PppReplaced') -or $script:ready -ne $expectedReady) {
@@ -279,6 +288,9 @@ foreach ($mode in $modes) {
         throw "Incorrect DHCP DNS or MTU in $mode"
     }
     if ($mode -in 'TransientDns','ManualDrift' -and $script:checks -lt 6) { throw "Runtime reads skipped in $mode" }
+    if ($mode -eq 'SlowStart' -and ($script:starts -join ',') -cne 'WiFiDirect,WiFiDirect,WiFiDirect,Network,Network,Network') {
+        throw 'Expected two throttled heartbeats in each startup wait'
+    }
     if (($expectedReady -or $mode -eq 'NatReplaced') -and $script:natChecks -lt 1) {
         throw "Missing NAT monitoring in $mode"
     }
@@ -392,6 +404,7 @@ foreach ($RecoverOnly in $true,$false) {
     $script:Step = 'Recovery'
     $script:LastStatus = 'Starting/Recovery'
     Set-HostStatus 'Starting' 'test'
+    if ($script:StartingMessage -cne 'test' -or $script:NextStarting -ne $script:tick.AddSeconds(10)) { throw 'Invalid starting heartbeat' }
     if ($script:beat.RecoverOnly -isnot [bool] -or $script:beat.RecoverOnly -ne $RecoverOnly) { throw 'Recovery status flag lost' }
 }
 # Parse the alternate command line entry point without running its elevation
